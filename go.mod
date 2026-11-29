@@ -2,6 +2,6 @@ module github.com/singularityos-lab/sinty-recovery
 
 go 1.26
 
-require github.com/mirkobrombin/atomloops v0.2.10-0.20261129144125-178ce68c4495
+require github.com/mirkobrombin/atomloops v0.2.10-0.20261129173059-34f3cb9fe382
 
 require github.com/mirkobrombin/go-foundation v1.1.1 // indirect

@@ -1,0 +1,287 @@
+package sinty.recovery
+
+import bootkit
+import linux
+import std.bytes
+import std.env
+import std.format
+import std.fs
+import std.parse
+import std.text
+import std.time
+
+// One wireless network a scan found.
+struct Network {
+    SSID String
+    BSSID String
+    // Holds the level in dBm as wpa_supplicant reports it.
+    Signal i64
+    // Tells that the network asks for a key.
+    Secure bool
+}
+
+fn controlPath(iface String) String {
+    "/run/wpa_supplicant/" + iface
+}
+
+fn temporaryDirectory() String {
+    const configured = env.Get("TMPDIR")
+    match configured {
+        Ok(found): match found {
+            Some(value): {
+                if value != "" return text.Copy(value)
+                "/tmp"
+            }
+            None: "/tmp"
+        }
+        Err(error): "/tmp"
+    }
+}
+
+// A conversation with wpa_supplicant over its control socket. The path the
+// socket is bound to is removed when the conversation ends.
+struct wifiControl {
+    socket own linux.Socket
+    local String
+
+    fn drop(&self) void {
+        // The path is ours alone; nothing can be done if it is gone.
+        discard fs.RemoveFile(self.local)
+    }
+}
+
+fn openControl(iface String) Result<wifiControl, String> {
+    const control = controlPath(iface)
+    const local = temporaryDirectory() + "/wpa_ctrl_" + format.U32(linux.Process()) + "_" +
+        format.U64(time.MonotonicNow().Nanoseconds())
+    const socket = linux.LocalDatagram(local, control) else error {
+        // A failed dial may have left the path bound.
+        discard fs.RemoveFile(local)
+        return .Err(
+            "wifi: dial " + control + ": dial unixgram " + local + "->" + control +
+            ": connect: " + kernelError(error)
+        )
+    }
+    .Ok(wifiControl { socket = socket local = local })
+}
+
+fn quotedGo(value String) String {
+    bootkit.QuoteJSON(value)
+}
+
+// Sends one command and returns the reply, waiting three seconds for it.
+fn wifiCommand(control wifiControl, command String) Result<String, String> {
+    control.socket.Send(bytes.FromText(command)) else error {
+        return .Err("wifi: write " + quotedGo(command) + ": " + kernelError(error))
+    }
+    const reply = control.socket.Receive(8192, 3000) else error {
+        var why = kernelError(error)
+        if linux.TimedOut(error) {
+            why = "i/o timeout"
+        }
+        return .Err("wifi: read reply to " + quotedGo(command) + ": " + why)
+    }
+    const content = reply.Text() else {
+        return .Ok("")
+    }
+    .Ok(content)
+}
+
+fn contains(value String, part String) bool {
+    const found = text.Find(value, part)
+    match found {
+        None: false
+        Some(index): true
+    }
+}
+
+// Reads one line of scan results: BSSID, frequency, level, flags and SSID
+// between tabs.
+fn networkOf(line String) Option<Network> {
+    const bssid = cut(line, "\t")
+    const frequency = cut(bssid.after, "\t")
+    const level = cut(frequency.after, "\t")
+    const flags = cut(level.after, "\t")
+    if !flags.found return .None
+    const ssid = cut(flags.after, "\t")
+    var signal i64 = 0
+    const number = parse.I64(bootkit.Trim(level.before))
+    match number {
+        Ok(value): {
+            signal = value
+        }
+        Err(error): {}
+    }
+    .Some(Network {
+        SSID = text.Copy(ssid.before)
+        BSSID = text.Copy(bssid.before)
+        Signal = signal
+        Secure = contains(flags.before, "WPA") || contains(flags.before, "WEP")
+    })
+}
+
+fn networkJSON(network Network) String {
+    "{" + field("secure", format.Bool(network.Secure)) + "," +
+        field("signal", format.I64(network.Signal)) + "," +
+        field("ssid", bootkit.QuoteJSON(network.SSID)) + "}"
+}
+
+// Renders scan results as a JSON array, leaving the heading row out.
+fn scanJSON(results String) String {
+    var out = "["
+    var first = true
+    var heading = true
+    var rest = cut(results, "\n")
+    while rest.before != "" || rest.found {
+        const line = text.Copy(rest.before)
+        rest = cut(rest.after, "\n")
+        if heading {
+            heading = false
+            continue
+        }
+        if bootkit.Trim(line) == "" continue
+        const network = networkOf(line)
+        match network {
+            None: {}
+            Some(found): {
+                if !first {
+                    out += ","
+                }
+                out += networkJSON(found)
+                first = false
+            }
+        }
+    }
+    out + "]"
+}
+
+// Scans for wireless networks and returns the result table of
+// wpa_supplicant.
+fn wifiScanResults(iface String) Result<String, String> {
+    const control = openControl(iface) else reason {
+        return .Err(reason)
+    }
+    const started = wifiCommand(control, "SCAN") else reason {
+        return .Err(reason)
+    }
+    discard started
+    linux.Pause(3000)
+    wifiCommand(control, "SCAN_RESULTS")
+}
+
+// Scans for wireless networks and returns them as a JSON array.
+fn wifiScan(iface String) Result<String, String> {
+    const results = wifiScanResults(iface) else reason {
+        return .Err(reason)
+    }
+    .Ok(scanJSON(results))
+}
+
+// Keeps the lines of a result table that describe a network.
+fn networkLines(results String) bootkit.Names {
+    var out = bootkit.NoNames()
+    var heading = true
+    var rest = cut(results, "\n")
+    while rest.before != "" || rest.found {
+        const line = text.Copy(rest.before)
+        rest = cut(rest.after, "\n")
+        if heading {
+            heading = false
+            continue
+        }
+        if bootkit.Trim(line) == "" continue
+        const network = networkOf(line)
+        match network {
+            None: {}
+            Some(found): out.Append($line)
+        }
+    }
+    out
+}
+
+// Returns the value of one `key=value` line of a status report.
+fn statusField(status String, key String) String {
+    var rest = cut(status, "\n")
+    while rest.before != "" || rest.found {
+        const pair = cut(bootkit.Trim(rest.before), "=")
+        if pair.found && pair.before == key return text.Copy(pair.after)
+        rest = cut(rest.after, "\n")
+    }
+    ""
+}
+
+fn setNetwork(control wifiControl, id String, setting String) Result<void, String> {
+    const reply = wifiCommand(control, "SET_NETWORK " + id + " " + setting) else reason {
+        return .Err(reason)
+    }
+    if !text.StartsWith(reply, "OK") {
+        return .Err("wifi: SET_NETWORK " + setting + ": " + bootkit.Trim(reply))
+    }
+    .Ok
+}
+
+// Waits up to thirty seconds for the association to complete.
+fn waitConnected(control wifiControl, iface String) Result<void, String> {
+    const deadline = milliseconds() + 30000
+    while true {
+        const status = wifiCommand(control, "STATUS") else reason {
+            return .Err(reason)
+        }
+        if statusField(status, "wpa_state") == "COMPLETED" return .Ok
+        if milliseconds() > deadline {
+            return .Err(
+                "wifi: association to " + quotedGo(iface) +
+                " timed out (wrong password or out of range?)"
+            )
+        }
+        linux.Pause(1000)
+    }
+    .Ok
+}
+
+fn isNumber(value String) bool {
+    const number = parse.I64(value)
+    match number {
+        Ok(found): true
+        Err(error): false
+    }
+}
+
+// Joins a wireless network, with its key or without one, and takes an
+// address from its DHCP server.
+fn wifiConnect(iface String, ssid String, key String) Result<void, String> {
+    const control = openControl(iface) else reason {
+        return .Err(reason)
+    }
+    const added = wifiCommand(control, "ADD_NETWORK") else reason {
+        return .Err(reason)
+    }
+    const id = bootkit.Trim(added)
+    if !isNumber(id) return .Err("wifi: ADD_NETWORK returned " + quotedGo(id))
+    setNetwork(control, id, "ssid \"" + ssid + "\"") else reason {
+        return .Err(reason)
+    }
+    if key == "" {
+        setNetwork(control, id, "key_mgmt NONE") else reason {
+            return .Err(reason)
+        }
+    } else {
+        setNetwork(control, id, "psk \"" + key + "\"") else reason {
+            return .Err(reason)
+        }
+    }
+    const selected = wifiCommand(control, "SELECT_NETWORK " + id) else reason {
+        return .Err(reason)
+    }
+    discard selected
+    waitConnected(control, iface) else reason {
+        return .Err(reason)
+    }
+    const lease = acquireLease(iface) else reason {
+        return .Err("wifi: " + reason)
+    }
+    configureLease(iface, lease, "/etc/resolv.conf") else reason {
+        return .Err("wifi: " + reason)
+    }
+    .Ok
+}

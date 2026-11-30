@@ -1,0 +1,763 @@
+package sinty.recovery
+
+import bootkit
+import linux
+import std.bytes
+import std.format
+import std.fs
+import std.text
+
+// What an installation needs to know about the computer.
+struct StageRequest {
+    // Names the deployment record, as in /boot/rootfs/deployment.json.
+    Record String
+    Dirs bootkit.StageDirs
+    // Addresses the signed manifest, on the network or on a drive.
+    ManifestURL String
+    // Addresses the revocation list, or is empty.
+    RevocationURL String
+    // Names the release directory of a drive when installing from one.
+    LocalDir String
+    // Tells that the release was built for another computer's checks, as
+    // when a recovery drive installs it.
+    Foreign bool
+    // Counts the seconds since 1970.
+    Now u64
+}
+
+// Reports whether a release name carries a lower number than another.
+fn isDowngrade(candidate String, installed String) bool {
+    const wanted = bootkit.ReleaseNumber(candidate)
+    const current = bootkit.ReleaseNumber(installed)
+    match wanted {
+        None: false
+        Some(number): match current {
+            None: false
+            Some(other): number < other
+        }
+    }
+}
+
+fn anchorDirectory(rootfs String, version String) String {
+    rootfs + "/release/" + version
+}
+
+fn hasSeparator(version String) bool {
+    var index u64 = 0
+    while index < text.ByteLen(version) {
+        const code = bootkit.ByteAt(version, index)
+        if code == 47 || code == 92 return true
+        index += 1
+    }
+    false
+}
+
+fn removeTree(path String) void {
+    discard fs.RemoveTree(path, 4096, 16)
+}
+
+fn commitDirectory(directory String) Result<void, String> {
+    linux.SyncPath(directory) else {
+        return .Err("sync " + directory + ": input/output error")
+    }
+    linux.Sync()
+    .Ok
+}
+
+fn writeSigned(directory String, name String, data bytes.Bytes) Result<void, String> {
+    linux.WriteWhole(directory + "/" + name, data) else {
+        return .Err("write " + directory + "/" + name + ": input/output error")
+    }
+    .Ok
+}
+
+// Keeps the signed files of a release beside the root slots, and forgets
+// the releases the computer no longer has.
+fn saveAnchor(
+    rootfs String,
+    version String,
+    keep bootkit.Names,
+    data bytes.Bytes,
+    signature bytes.Bytes,
+    certificate bytes.Bytes,
+    certSignature bytes.Bytes
+) Result<void, String> {
+    if rootfs == "" || version == "" || hasSeparator(version) {
+        return .Err("release anchor: bad version")
+    }
+    const directory = anchorDirectory(rootfs, version)
+    const staged = directory + ".tmp"
+    removeTree(staged)
+    fs.CreateDirectory(staged) else {
+        return .Err("mkdir " + staged + ": input/output error")
+    }
+    writeSigned(staged, "manifest.json", data) else reason {
+        return .Err(reason)
+    }
+    writeSigned(staged, "manifest.json.sig", signature) else reason {
+        return .Err(reason)
+    }
+    writeSigned(staged, "signing-cert.json", certificate) else reason {
+        return .Err(reason)
+    }
+    writeSigned(staged, "signing-cert.json.sig", certSignature) else reason {
+        return .Err(reason)
+    }
+    removeTree(directory)
+    fs.Rename(staged, directory) else {
+        removeTree(staged)
+        return .Err("rename " + staged + ": input/output error")
+    }
+    const releases = rootfs + "/release"
+    const kept = bootkit.ChildNames(releases)
+    var index = 0
+    while index < kept.Len() {
+        const name = kept.At(index)
+        if name != version && !keep.Contains(name) {
+            removeTree(releases + "/" + name)
+        }
+        index += 1
+    }
+    linux.SyncPath(releases) else {
+        return .Err("sync " + releases + ": input/output error")
+    }
+    .Ok
+}
+
+// Points the addresses of a manifest at the files of a release directory.
+fn localize(&manifest bootkit.Manifest, directory String) void {
+    const base = fileScheme() + directory + "/"
+    manifest.RootFSParts = bootkit.NoNames()
+    manifest.RootFSURL = base + "rootfs.erofs"
+    if manifest.RootFSHashTreeURL != "" {
+        manifest.RootFSHashTreeURL = base + "rootfs.hash"
+    }
+    manifest.KernelcacheURL = base + "kernelcache.efi"
+    if manifest.KernelcacheSigURL != "" {
+        manifest.KernelcacheSigURL = base + "kernelcache.efi.sig"
+    }
+    if manifest.LoaderURL != "" {
+        manifest.LoaderURL = base + "loader.efi"
+    }
+    if manifest.LoaderSigURL != "" {
+        manifest.LoaderSigURL = base + "loader.efi.sig"
+    }
+    if manifest.RecoveryURL != "" {
+        manifest.RecoveryURL = base + "kernelcache-recovery.efi"
+    }
+    if manifest.RecoverySigURL != "" {
+        manifest.RecoverySigURL = base + "kernelcache-recovery.efi.sig"
+    }
+    var bundles = bootkit.NoFirmwareSpecs()
+    var index = 0
+    while index < manifest.Firmware.Len() {
+        const entry = manifest.Firmware.At(index)
+        index += 1
+        match entry {
+            None: {}
+            Some(found): {
+                var spec = found
+                const legacy = spec.Name == "default"
+                if spec.URL != "" {
+                    spec.URL = base + bundleFile(spec.Name, legacy, ".img")
+                }
+                if spec.HashTreeURL != "" {
+                    spec.HashTreeURL = base + bundleFile(spec.Name, legacy, ".hash")
+                }
+                bundles.Append($spec)
+            }
+        }
+    }
+    manifest.Firmware = bundles
+}
+
+// Names the file of a bundle in a release directory. The single unnamed
+// bundle of older releases sits beside the root image.
+fn bundleFile(name String, legacy bool, extension String) String {
+    if legacy return "firmware" + extension
+    "firmware/" + name + extension
+}
+
+task fetched($url String, $destination String) Result<void, String> {
+    const fetching = spawn FetchTo($url, $destination)
+    const outcome = $fetching.wait()
+    const size = outcome else reason {
+        return .Err(reason)
+    }
+    discard size
+    .Ok
+}
+
+// Joins the parts of a root image, fetched one by one, into one file.
+fn fetchParts(parts bootkit.Names, destination String) Result<void, String> {
+    const whole = destination + ".whole"
+    discard fs.RemoveFile(whole)
+    var offset u64 = 0
+    var index = 0
+    while index < parts.Len() {
+        const part = destination + ".part" + format.I32(index)
+        const fetching = spawn fetched(parts.At(index), text.Copy(part))
+        const outcome = $fetching.wait()
+        outcome else reason {
+            return .Err(reason)
+        }
+        const size = fs.Size(part) else {
+            return .Err("open " + part + ": no such file or directory")
+        }
+        var done u64 = 0
+        while done < size {
+            var length = size - done
+            if length > 4194304 {
+                length = 4194304
+            }
+            const chunk = linux.ReadRange(part, done, length) else {
+                return .Err("read " + part + ": input/output error")
+            }
+            linux.WriteRange(whole, offset + done, chunk) else {
+                return .Err("write " + whole + ": input/output error")
+            }
+            done += length
+        }
+        offset += size
+        discard fs.RemoveFile(part)
+        index += 1
+    }
+    linux.SyncPath(whole) else {
+        return .Err("sync " + whole + ": input/output error")
+    }
+    fs.Replace(whole, destination) else {
+        return .Err("rename " + whole + ": input/output error")
+    }
+    linux.SyncPath(parentOf(destination)) else {
+        return .Err("sync " + parentOf(destination) + ": input/output error")
+    }
+    .Ok
+}
+
+fn removeFile(path String) void {
+    discard fs.RemoveFile(path)
+}
+
+// Fetches a file into a slot and checks it against the hash the signed
+// manifest promises, removing it when it does not match.
+task fetchChecked($url String, $destination String, $hash String) Result<void, String> {
+    const fetching = spawn fetched(text.Copy(url), text.Copy(destination))
+    const outcome = $fetching.wait()
+    outcome else reason {
+        return .Err(reason)
+    }
+    bootkit.VerifySHA256(destination, hash) else reason {
+        removeFile(destination)
+        return .Err(reason)
+    }
+    .Ok
+}
+
+fn stageRoot(manifest bootkit.Manifest, rootPath String) Result<void, String> {
+    if manifest.RootFSParts.Len() > 0 {
+        fetchParts(manifest.RootFSParts, rootPath) else reason {
+            return .Err(reason)
+        }
+    } else {
+        const fetching = spawn fetched(text.Copy(manifest.RootFSURL), text.Copy(rootPath))
+        const outcome = $fetching.wait()
+        outcome else reason {
+            return .Err(reason)
+        }
+    }
+    bootkit.VerifySHA256(rootPath, manifest.RootFSHash) else reason {
+        removeFile(rootPath)
+        return .Err(reason)
+    }
+    .Ok
+}
+
+// Unwraps a bundle taken from a list, giving a nameless one past its end.
+fn specOr($entry Option<bootkit.FirmwareSpec>) bootkit.FirmwareSpec {
+    match entry {
+        Some(spec): spec
+        None: bootkit.FirmwareSpec {
+            Name = ""
+            URL = ""
+            Hash = ""
+            VerityHash = ""
+            HashTreeURL = ""
+            HashTreeHash = ""
+            Version = 0
+            MinVersion = 0
+            Chips = bootkit.NoNames()
+            KernelMin = ""
+            KernelMax = ""
+            OptIn = false
+            CriticalDevices = bootkit.NoNames()
+        }
+    }
+}
+
+// Copies of the four signed files of a release, to hand to a task.
+struct signedFiles {
+    data own bytes.Bytes
+    signature own bytes.Bytes
+    certificate own bytes.Bytes
+    certSignature own bytes.Bytes
+}
+
+fn signedCopies(
+    data bytes.Bytes,
+    signature bytes.Bytes,
+    certificate bytes.Bytes,
+    certSignature bytes.Bytes
+) Result<signedFiles, String> {
+    const first = data.Copy() else {
+        return .Err("out of memory")
+    }
+    const second = signature.Copy() else {
+        return .Err("out of memory")
+    }
+    const third = certificate.Copy() else {
+        return .Err("out of memory")
+    }
+    const fourth = certSignature.Copy() else {
+        return .Err("out of memory")
+    }
+    .Ok(signedFiles {
+        data = first
+        signature = second
+        certificate = third
+        certSignature = fourth
+    })
+}
+
+fn loadRecord(path String) Result<bootkit.Deployment, String> {
+    const loaded = bootkit.LoadDeployment(path)
+    match loaded {
+        None: .Err("deployment: no valid WAL")
+        Some(found): .Ok(found)
+    }
+}
+
+// Says why a release cannot be installed while another one waits.
+fn pendingUpdateError(record bootkit.Deployment, what String) String {
+    const running = bootkit.BootedIdentity()
+    if running.VerityHash != "" && running.VerityHash == record.RootFS.PendingHash {
+        var threshold = record.Kernelcache.StableThreshold
+        if threshold <= 0 {
+            threshold = 3
+        }
+        return what + ": the system update is being confirmed (" +
+            format.I64(record.Kernelcache.StableBoots) + " of " + format.I64(threshold) +
+            " good starts), restart to finish it first"
+    }
+    what + ": a system update is waiting for a reboot, finish it first"
+}
+
+// Settles what is already installed before a release from the network is
+// staged: a trial of another system blocks it, and a running update that
+// booted well becomes the installed one.
+fn settleInstalled(request StageRequest) Result<void, String> {
+    const record = loadRecord(request.Record) else reason {
+        return .Err(reason)
+    }
+    const pending = text.Copy(record.RootFS.Pending)
+    if record.HasPending() && request.Dirs.Rootfs != "" && !hasSeparator(pending) {
+        const trial = anchorDirectory(request.Dirs.Rootfs, pending) + "/six-bridge-trial"
+        if bootkit.PathExists(trial) return .Err(pendingUpdateError(record, "SIX trial"))
+    }
+    const promoted = bootkit.PromoteRunningCandidate(
+        request.Record,
+        request.Dirs,
+        bootkit.BootedIdentity(),
+        request.Now
+    )
+    const done = promoted else reason {
+        return .Err("stage: promote the running candidate: " + reason)
+    }
+    discard done
+    .Ok
+}
+
+// Fetches one firmware bundle, its hash tree and the signed files that
+// vouch for it into the next slot of its directory.
+task stageBundle(
+    $directory String,
+    $spec bootkit.FirmwareSpec,
+    $data own bytes.Bytes,
+    $signature own bytes.Bytes,
+    $certificate own bytes.Bytes,
+    $certSignature own bytes.Bytes
+) Result<void, String> {
+    fs.CreateDirectory(directory) else {
+        return .Err("mkdir " + directory + ": input/output error")
+    }
+    const image = directory + "/firmware-next.img"
+    const imaging = spawn fetchChecked(text.Copy(spec.URL), text.Copy(image), text.Copy(spec.Hash))
+    const imaged = $imaging.wait()
+    imaged else reason {
+        return .Err(reason)
+    }
+    if spec.VerityHash != "" {
+        const treeing = spawn fetchChecked(
+            text.Copy(spec.HashTreeURL),
+            directory + "/firmware-next.hash",
+            text.Copy(spec.HashTreeHash)
+        )
+        const treed = $treeing.wait()
+        treed else reason {
+            removeFile(image)
+            return .Err(reason)
+        }
+    }
+    const anchored = bootkit.WriteFirmwareAnchor(
+        directory,
+        "next",
+        data,
+        signature,
+        certificate,
+        certSignature
+    )
+    anchored else reason {
+        removeFile(image)
+        return .Err("stage: persist firmware anchor for \"" + spec.Name + "\": " + reason)
+    }
+    .Ok
+}
+
+// Checks a release against what is installed before anything is fetched.
+fn checkRelease(
+    request StageRequest,
+    manifest bootkit.Manifest,
+    chips bootkit.Names,
+    opted bootkit.Names
+) Result<void, String> {
+    if !request.Foreign {
+        settleInstalled(request) else reason {
+            return .Err(reason)
+        }
+    }
+    const current = loadRecord(request.Record) else reason {
+        return .Err(reason)
+    }
+    if isDowngrade(manifest.Version, current.RootFS.Current) {
+        return .Err(
+            "stage: " + manifest.Version + " is below installed " + current.RootFS.Current +
+            " -- refused (anti-rollback)"
+        )
+    }
+    if !request.Foreign {
+        const coupled = bootkit.CoupledKernelCheck(
+            manifest,
+            chips,
+            opted,
+            bootkit.RunningKernel()
+        )
+        coupled else reason {
+            return .Err("stage: " + reason)
+        }
+    }
+    .Ok
+}
+
+// Fetches the root image, its hash tree, the kernel image and its
+// signature into the next slots, each checked against the manifest.
+fn stageImages(
+    manifest bootkit.Manifest,
+    rootfsDir String,
+    espDir String
+) Result<void, String> {
+    fs.CreateDirectory(rootfsDir) else {
+        return .Err("mkdir " + rootfsDir + ": input/output error")
+    }
+    const rootPath = rootfsDir + "/rootfs-next.erofs"
+    stageRoot(manifest, rootPath) else reason {
+        return .Err(reason)
+    }
+    if manifest.RootFSHashTreeURL == "" {
+        removeFile(rootPath)
+        return .Err(
+            "stage: manifest carries no rootfs hash tree -- refusing (candidate would not boot)"
+        )
+    }
+    const treePath = rootfsDir + "/rootfs-next.hash"
+    const treeing = spawn fetchChecked(
+        text.Copy(manifest.RootFSHashTreeURL),
+        text.Copy(treePath),
+        text.Copy(manifest.RootFSHashTreeHash)
+    )
+    const treed = $treeing.wait()
+    treed else reason {
+        removeFile(rootPath)
+        return .Err(reason)
+    }
+    fs.CreateDirectory(espDir) else {
+        return .Err("mkdir " + espDir + ": input/output error")
+    }
+    removeFile(espDir + "/loader-candidate")
+    removeFile(espDir + "/loader-ran")
+    const kernelPath = espDir + "/kernelcache-next.efi"
+    const kerneling = spawn fetchChecked(
+        text.Copy(manifest.KernelcacheURL),
+        text.Copy(kernelPath),
+        text.Copy(manifest.KernelcacheHash)
+    )
+    const kerneled = $kerneling.wait()
+    kerneled else reason {
+        return .Err(reason)
+    }
+    if manifest.KernelcacheSigURL == "" {
+        removeFile(kernelPath)
+        return .Err(
+            "stage: manifest carries no kernelcache signature -- refusing " +
+            "(loader would not chain it)"
+        )
+    }
+    const signing = spawn fetchChecked(
+        text.Copy(manifest.KernelcacheSigURL),
+        kernelPath + ".sig",
+        text.Copy(manifest.KernelcacheSigHash)
+    )
+    const signed = $signing.wait()
+    signed else reason {
+        removeFile(kernelPath)
+        return .Err(reason)
+    }
+    .Ok
+}
+
+// Fetches the firmware bundles this machine wants and returns them.
+fn stageFirmware(
+    request StageRequest,
+    manifest bootkit.Manifest,
+    chips bootkit.Names,
+    opted bootkit.Names,
+    signed signedFiles
+) Result<bootkit.FirmwareSpecs, String> {
+    const firmwareDir = text.Copy(request.Dirs.Firmware)
+    if manifest.Firmware.Len() > 0 && firmwareDir == "" {
+        return .Err("stage: manifest has a firmware track but no firmware dir configured")
+    }
+    var kernel = text.Copy(manifest.KernelRelease)
+    if kernel == "" {
+        kernel = bootkit.RunningKernel()
+    }
+    const installed = loadRecord(request.Record) else reason {
+        return .Err(reason)
+    }
+    var staged = bootkit.NoFirmwareSpecs()
+    var bundle = 0
+    while bundle < manifest.Firmware.Len() {
+        const entry = manifest.Firmware.At(bundle)
+        bundle += 1
+        const spec = specOr($entry)
+        if spec.Name == "" continue
+        if !spec.Wanted(opted) || !spec.MatchesHardware(chips, kernel) continue
+        const known = installed.Firmware.Has(spec.Name)
+        if known && spec.Version <= installed.Firmware.Named(spec.Name).MinVersion continue
+        const copies = signedCopies(
+            signed.data,
+            signed.signature,
+            signed.certificate,
+            signed.certSignature
+        ) else reason {
+            return .Err(reason)
+        }
+        const signedFiles { data signature certificate certSignature } = copies
+        const bundling = spawn stageBundle(
+            firmwareDir + "/" + spec.Name,
+            spec.Clone(),
+            $data,
+            $signature,
+            $certificate,
+            $certSignature
+        )
+        const bundled = $bundling.wait()
+        bundled else reason {
+            return .Err(reason)
+        }
+        staged.Append($spec)
+    }
+    .Ok(staged)
+}
+
+// Marks the staged bundles pending in the record and lists them by name
+// and version.
+fn deployStaged(
+    &record bootkit.Deployment,
+    staged bootkit.FirmwareSpecs
+) Result<String, String> {
+    var names = ""
+    var index = 0
+    while index < staged.Len() {
+        const entry = staged.At(index)
+        index += 1
+        const spec = specOr($entry)
+        if spec.Name == "" continue
+        if !record.DeployFirmware(spec.Name, spec.Version, spec.VerityHash) {
+            return .Err(
+                "stage: firmware bundle \"" + spec.Name + "\" v" + format.I64(spec.Version) +
+                " is below its anti-rollback floor -- refused"
+            )
+        }
+        if names != "" {
+            names += ", "
+        }
+        names += spec.Name + " v" + format.I64(spec.Version)
+    }
+    .Ok(names)
+}
+
+// Makes the next slot of each staged bundle its active one.
+fn activateStaged(
+    version String,
+    firmwareDir String,
+    staged bootkit.FirmwareSpecs
+) Result<void, String> {
+    var index = 0
+    while index < staged.Len() {
+        const entry = staged.At(index)
+        index += 1
+        const spec = specOr($entry)
+        if spec.Name == "" continue
+        bootkit.ActivateFirmwareSlot(firmwareDir + "/" + spec.Name) else reason {
+            return .Err(
+                "staged " + version + " but activating firmware bundle \"" +
+                spec.Name + "\" failed: " + reason
+            )
+        }
+    }
+    .Ok
+}
+
+// Commits the slot directories to disk before the record names them.
+fn commitSlots(
+    version String,
+    rootfsDir String,
+    firmwareDir String,
+    espDir String
+) Result<void, String> {
+    commitDirectory(rootfsDir) else reason {
+        return .Err(
+            "staged " + version + " but committing " + rootfsDir + " failed: " + reason
+        )
+    }
+    if firmwareDir != "" && bootkit.PathExists(firmwareDir) {
+        commitDirectory(firmwareDir) else reason {
+            return .Err(
+                "staged " + version + " but committing " + firmwareDir + " failed: " +
+                reason
+            )
+        }
+    }
+    commitDirectory(espDir) else reason {
+        return .Err(
+            "staged " + version + " but committing " + espDir + " failed: " + reason
+        )
+    }
+    .Ok
+}
+
+// Records the staged release, keeps its signed files, commits everything to
+// disk and arms the first boot. Returns the sentence for the owner.
+fn armRelease(
+    request StageRequest,
+    version String,
+    verity String,
+    staged bootkit.FirmwareSpecs,
+    signed signedFiles
+) Result<String, String> {
+    const rootfsDir = text.Copy(request.Dirs.Rootfs)
+    const espDir = text.Copy(request.Dirs.ESP)
+    const firmwareDir = text.Copy(request.Dirs.Firmware)
+    const found = loadRecord(request.Record) else reason {
+        return .Err(reason)
+    }
+    var record = found
+    var keep = bootkit.NoNames()
+    keep.Append(text.Copy(record.RootFS.Current))
+    keep.Append(text.Copy(record.RootFS.LastKnownGood))
+    keep.Append(text.Copy(record.RootFS.Pending))
+    record.Deploy(version)
+    record.RootFS.PendingHash = text.Copy(verity)
+    const names = deployStaged(&record, staged) else reason {
+        return .Err(reason)
+    }
+    const anchored = saveAnchor(
+        rootfsDir,
+        version,
+        keep,
+        signed.data,
+        signed.signature,
+        signed.certificate,
+        signed.certSignature
+    )
+    anchored else reason {
+        return .Err("stage " + version + ": keeping its signed manifest: " + reason)
+    }
+    commitSlots(version, rootfsDir, firmwareDir, espDir) else reason {
+        return .Err(reason)
+    }
+    bootkit.SaveDeployment(record, request.Record) else reason {
+        return .Err(reason)
+    }
+    commitDirectory(parentOf(request.Record)) else reason {
+        return .Err(
+            "staged " + version + " but committing the deployment state failed: " + reason
+        )
+    }
+    bootkit.SyncBootState(request.Record, request.Dirs) else reason {
+        return .Err("staged " + version + " but arming boot-state failed: " + reason)
+    }
+    activateStaged(version, firmwareDir, staged) else reason {
+        return .Err(reason)
+    }
+    var artifacts = "rootfs + kernelcache fetched + verified"
+    if names != "" {
+        artifacts = "rootfs + kernelcache + firmware [" + names + "] fetched + verified"
+    }
+    .Ok("staged " + version + " (" + artifacts + "); reboot to try it")
+}
+
+// Installs a release into the next slots and arms its first boot: the
+// signed manifest is checked first, every file is checked against it, and
+// nothing the loader starts changes until all of them are in place.
+task Stage($request StageRequest, $rootKey own bytes.Bytes, $work String) Result<String, String> {
+    const checking = spawn FetchVerifiedManifest(
+        text.Copy(request.ManifestURL),
+        text.Copy(request.RevocationURL),
+        $rootKey,
+        text.Copy(work),
+        request.Now
+    )
+    const checked = $checking.wait()
+    const verified = checked else reason {
+        return .Err(reason)
+    }
+    const VerifiedManifest {
+        Manifest as read
+        Data
+        Signature
+        Certificate
+        CertificateSignature
+    } = verified
+    var manifest = read
+    if request.LocalDir != "" {
+        localize(&manifest, request.LocalDir)
+    }
+    const signed = signedFiles {
+        data = Data
+        signature = Signature
+        certificate = Certificate
+        certSignature = CertificateSignature
+    }
+    const chips = bootkit.DetectGPUChips("")
+    const opted = bootkit.OptedIn(bootkit.OptInPath())
+    checkRelease(request, manifest, chips, opted) else reason {
+        return .Err(reason)
+    }
+    stageImages(manifest, request.Dirs.Rootfs, request.Dirs.ESP) else reason {
+        return .Err(reason)
+    }
+    const staged = stageFirmware(request, manifest, chips, opted, signed) else reason {
+        return .Err(reason)
+    }
+    armRelease(request, manifest.Version, manifest.RootFSVerityHash, staged, signed)
+}

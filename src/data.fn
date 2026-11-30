@@ -1,0 +1,215 @@
+package sinty.recovery
+
+import bootkit
+import linux
+import std.fs
+import std.text
+import std.time
+
+fn copyRepair(repair bootkit.Repair) bootkit.Repair {
+    bootkit.Repair {
+        Device = text.Copy(repair.Device)
+        Verdict = repair.Verdict
+        Failed = bootkit.CopyNames(repair.Failed)
+        Before = text.Copy(repair.Before)
+        Fix = text.Copy(repair.Fix)
+        After = text.Copy(repair.After)
+        Fixed = repair.Fixed
+    }
+}
+
+// Checks the damaged data partition without writing to it.
+fn dataCheck(config Config) Result<bootkit.Repair, String> {
+    if config.BrokenData == "" return .Err("the data partition is not damaged")
+    var runner = bootkit.SystemRunner {}
+    .Ok(bootkit.CheckF2FS(config.BrokenData, &runner))
+}
+
+// Says what a check found, for the screen.
+fn checkSentence(verdict bootkit.CheckVerdict) String {
+    match verdict {
+        Clean: "The check found no damage."
+        Accounting: "The check found damage that can be repaired safely."
+        Unrepairable: "The data partition cannot be repaired."
+        NeedsUser: "The check found damage that may remove files when repaired."
+    }
+}
+
+// Lists the accounts whose PIN this device can check without their data:
+// one verifier file a user on the ESP.
+fn verifierUsers(config Config) bootkit.Names {
+    const directory = config.Dirs.ESP + "/state/pin"
+    const names = bootkit.ChildNames(directory).Sorted()
+    var users = bootkit.NoNames()
+    var index = 0
+    while index < names.Len() {
+        const name = names.At(index)
+        const size = text.ByteLen(name)
+        if size > 5 && bootkit.Slice(name, size - 5, size) == ".priv" {
+            users.Append(bootkit.Slice(name, 0, size - 5))
+        }
+        index += 1
+    }
+    users
+}
+
+// Checks a PIN against every verifier. A verifier that cannot be asked is
+// an error only when no other accepts the PIN.
+fn pinMatches(config Config, pin String) Result<bool, String> {
+    if !validPIN(pin) return .Ok(false)
+    const users = verifierUsers(config)
+    var failure = ""
+    var index = 0
+    while index < users.Len() {
+        const arguments = ["verify-pin", "--uid", users.At(index), "--verifier"]
+        const ran = runKeyTool(config.KeyTool, arguments, pin + "\n")
+        match ran {
+            Ok(result): {
+                if result.exitCode == 0 return .Ok(true)
+            }
+            Err(reason): {
+                failure = reason
+            }
+        }
+        index += 1
+    }
+    if failure != "" return .Err(failure)
+    .Ok(false)
+}
+
+// What a repair attempt leaves: the sentence for the owner, and the check
+// to remember for the report.
+struct RepairOutcome {
+    Ok bool
+    Message String
+    Check Option<bootkit.Repair>
+}
+
+fn repairOutcome(ok bool, message String, $check Option<bootkit.Repair>) RepairOutcome {
+    RepairOutcome { Ok = ok Message = text.Copy(message) Check = check }
+}
+
+fn logRepair(repair bootkit.Repair) void {
+    bootkit.MountEFIVariables()
+    bootkit.LogDataRepair(bootkit.EFIVariables(), repair)
+}
+
+// Repairs the data partition. Damage that only concerns the accounting is
+// repaired at once; a repair that can remove files needs the owner's PIN
+// and the word REPAIR.
+fn dataRepair(config Config, pin String, confirm String) RepairOutcome {
+    const checked = dataCheck(config)
+    const check = match checked {
+        Ok(found): found
+        Err(reason): {
+            return repairOutcome(false, reason, .None)
+        }
+    }
+    var runner = bootkit.SystemRunner {}
+    match check.Verdict {
+        Clean: {
+            const message = "The check found no damage. Nothing was changed."
+            return repairOutcome(true, message, .Some(check))
+        }
+        Accounting: {
+            const fixed = bootkit.RepairF2FS(config.BrokenData, &runner)
+            logRepair(fixed)
+            if !fixed.Fixed {
+                const message = "The repair did not complete. Save the report and reinstall."
+                return repairOutcome(false, message, .Some(fixed))
+            }
+            return repairOutcome(true, "The data partition was repaired.", .Some(fixed))
+        }
+        Unrepairable: {
+            const message = "This data partition cannot be repaired. Nothing was changed. " +
+                "Save a report, then reinstall."
+            return repairOutcome(false, message, .Some(check))
+        }
+        NeedsUser: {}
+    }
+    if verifierUsers(config).Len() == 0 {
+        const message = "This repair can remove files and needs the owner's PIN, which " +
+            "cannot be checked on this device. Nothing was changed."
+        return repairOutcome(false, message, .Some(check))
+    }
+    const matched = pinMatches(config, pin)
+    const valid = match matched {
+        Ok(value): value
+        Err(reason): {
+            const message = "The owner's PIN could not be checked. Nothing was changed."
+            return repairOutcome(false, message, .Some(check))
+        }
+    }
+    if !valid return repairOutcome(false, "Incorrect PIN. Nothing was changed.", .Some(check))
+    if confirm != "REPAIR" {
+        const message = "The repair was not confirmed. Nothing was changed."
+        return repairOutcome(false, message, .Some(check))
+    }
+    const forced = bootkit.ForceRepairF2FS(check, &runner)
+    logRepair(forced)
+    if !forced.Fixed {
+        const message = "The repair did not complete. Save the report and reinstall."
+        return repairOutcome(false, message, .Some(forced))
+    }
+    const message = "The data partition was repaired. Damaged files that could not be " +
+        "read back were removed."
+    repairOutcome(true, message, .Some(forced))
+}
+
+// Writes a file so that a power cut leaves the old one or the new one.
+fn writeDurable(path String, content String) Result<void, String> {
+    const staged = path + ".tmp"
+    if !bootkit.WritesText(staged, content) return .Err("write " + staged + ": input/output error")
+    linux.ChangeMode(staged, 420) else {
+        return .Err("chmod " + staged + ": operation not permitted")
+    }
+    linux.SyncPath(staged) else {
+        return .Err("sync " + staged + ": input/output error")
+    }
+    fs.Replace(staged, path) else {
+        return .Err("rename " + staged + ": input/output error")
+    }
+    syncDirectory(parentOf(path))
+}
+
+// Returns the moment as `YYYYMMDD-HHMMSS` in UTC, for a file name.
+fn fileStamp(seconds u64) String {
+    const stamp = bootkit.Timestamp(seconds)
+    bootkit.Slice(stamp, 0, 4) + bootkit.Slice(stamp, 5, 7) + bootkit.Slice(stamp, 8, 10) + "-" +
+        bootkit.Slice(stamp, 11, 13) + bootkit.Slice(stamp, 14, 16) + bootkit.Slice(stamp, 17, 19)
+}
+
+// Saves the last check as a report on the ESP and returns its path.
+fn saveReport(config Config, check bootkit.Repair) Result<String, String> {
+    const directory = config.Dirs.ESP + "/state"
+    fs.CreateDirectory(directory) else {
+        return .Err("mkdir " + directory + ": input/output error")
+    }
+    const path = directory + "/SINTYRECOVERY-" + fileStamp(time.Now().Unix()) + ".txt"
+    writeDurable(path, check.Report("SINTYRECOVERY")) else reason {
+        return .Err(reason)
+    }
+    .Ok(path)
+}
+
+// Tells the loader to start the system at the next boot, unless the data
+// partition still needs a repair.
+fn startSystem(config Config) Verdict {
+    if config.BrokenData != "" {
+        const checked = dataCheck(config)
+        const clean = match checked {
+            Ok(found): match found.Verdict {
+                Clean: true
+                _: false
+            }
+            Err(reason): false
+        }
+        if !clean return refused("The data partition still needs a repair.")
+    }
+    const state = "target=active\ntrial=0\nattempts=0\n"
+    const written = writeDurable(config.Dirs.ESP + "/boot-state", state)
+    match written {
+        Ok: done("Sinty OS will start at the next boot.")
+        Err(reason): refused("The boot state could not be written: " + reason)
+    }
+}

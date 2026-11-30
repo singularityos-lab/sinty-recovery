@@ -1,0 +1,592 @@
+package sinty.recovery
+
+import bootkit
+import linux
+import std.bytes
+import std.format
+import std.text
+import std.time
+
+// What a DHCP server granted.
+struct Lease {
+    Address u64
+    // Counts the leading one bits of the network mask.
+    Prefix u64
+    // Holds the default router, or zero when the server named none.
+    Router u64
+    // Holds the name servers, four bytes each.
+    DNS own bytes.Bytes
+    Server u64
+    Seconds u64
+}
+
+// A DHCP message as far as a client reads it.
+struct dhcpMessage {
+    op u64
+    xid u64
+    yiaddr u64
+    kind u64
+    subnet own bytes.Bytes
+    router own bytes.Bytes
+    dns own bytes.Bytes
+    server own bytes.Bytes
+    leaseTime own bytes.Bytes
+}
+
+// Sums a buffer as sixteen bit words for an IPv4 header.
+fn checksum(data bytes.Bytes, length u64) u64 {
+    var sum u64 = 0
+    var index u64 = 0
+    while index + 1 < length {
+        sum += big16(data, index)
+        index += 2
+    }
+    if length % 2 == 1 {
+        sum += octet(data, length - 1) * 256
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 65535) + (sum >> 16)
+    }
+    (sum ^ 65535) & 65535
+}
+
+// Wraps a payload in an IPv4 header and a UDP header, sent from no address
+// to every station.
+fn udpPacket(payload bytes.Bytes, sourcePort u64, targetPort u64) Option<own bytes.Bytes> {
+    const length = sizeOfBytes(payload)
+    const total = length + 28
+    const opened = newOctetWriter(total)
+    var writer = match opened {
+        None: {
+            return .None
+        }
+        Some(found): found
+    }
+    writer.put(69)
+    writer.put(0)
+    writer.putBig16(total)
+    writer.putZeros(4)
+    writer.put(64)
+    writer.put(17)
+    writer.putZeros(2)
+    writer.putZeros(4)
+    writer.putBig32(4294967295)
+    writer.putBig16(sourcePort)
+    writer.putBig16(targetPort)
+    writer.putBig16(length + 8)
+    writer.putZeros(2)
+    writer.putBytes(payload)
+    const header = headerSum(total)
+    writer.set(10, header >> 8)
+    writer.set(11, header)
+    writer.finish()
+}
+
+// Computes the checksum of the header `udpPacket` writes for a packet of
+// the given total length.
+fn headerSum(total u64) u64 {
+    var sum u64 = 17664 + total + 16401 + 65535 + 65535
+    while (sum >> 16) != 0 {
+        sum = (sum & 65535) + (sum >> 16)
+    }
+    (sum ^ 65535) & 65535
+}
+
+// Returns the UDP payload of an IPv4 packet sent to a port, or nothing for
+// any other packet, a fragment or a malformed one.
+fn udpPayload(packet bytes.Bytes, port u64) Option<own bytes.Bytes> {
+    const length = sizeOfBytes(packet)
+    if length < 20 || (octet(packet, 0) >> 4) != 4 || octet(packet, 9) != 17 return .None
+    const header = (octet(packet, 0) & 15) * 4
+    const total = big16(packet, 2)
+    if header < 20 || total > length || total < header + 8 return .None
+    if (big16(packet, 6) & 16383) != 0 return .None
+    if big16(packet, header + 2) != port return .None
+    const declared = big16(packet, header + 4)
+    if declared < 8 || declared > total - header return .None
+    const payload = packet.Slice(header + 8, header + declared) else {
+        return .None
+    }
+    .Some(payload)
+}
+
+fn messageKindOption() u64 {
+    53
+}
+
+// Builds a DHCP request of a client: a discover when no address is asked
+// for, a request for that address otherwise.
+fn encodeRequest(
+    xid u64,
+    hardware bytes.Bytes,
+    requested u64,
+    server bytes.Bytes
+) Option<own bytes.Bytes> {
+    const opened = newOctetWriter(512)
+    var writer = match opened {
+        None: {
+            return .None
+        }
+        Some(found): found
+    }
+    const hardwareLength = sizeOfBytes(hardware)
+    writer.put(1)
+    writer.put(1)
+    writer.put(hardwareLength)
+    writer.put(0)
+    writer.putBig32(xid)
+    writer.putZeros(2)
+    writer.putBig16(32768)
+    writer.putZeros(16)
+    writer.putBytes(hardware)
+    writer.putZeros(240 - 28 - hardwareLength - 4)
+    writer.put(99)
+    writer.put(130)
+    writer.put(83)
+    writer.put(99)
+    var written u64 = 240
+    writer.put(messageKindOption())
+    writer.put(1)
+    if requested == 0 {
+        writer.put(1)
+    } else {
+        writer.put(3)
+        writer.put(50)
+        writer.put(4)
+        writer.putBig32(requested)
+        written += 6
+        if sizeOfBytes(server) == 4 {
+            writer.put(54)
+            writer.put(4)
+            writer.putBytes(server)
+            written += 6
+        }
+    }
+    written += 3
+    writer.put(55)
+    writer.put(4)
+    writer.put(1)
+    writer.put(3)
+    writer.put(6)
+    writer.put(51)
+    written += 6
+    writer.put(255)
+    written += 1
+    while written < 300 {
+        writer.put(0)
+        written += 1
+    }
+    writer.finish()
+}
+
+fn noBytes() own bytes.Bytes {
+    bytes.FromText("")
+}
+
+// Appends the value of one option to what an earlier option of the same
+// code held, as servers may split a long option.
+fn joined(earlier bytes.Bytes, data bytes.Bytes, start u64, length u64) own bytes.Bytes {
+    const opened = newOctetWriter(sizeOfBytes(earlier) + length)
+    var writer = match opened {
+        None: {
+            return noBytes()
+        }
+        Some(found): found
+    }
+    writer.putBytes(earlier)
+    var index u64 = 0
+    while index < length {
+        writer.put(octet(data, start + index))
+        index += 1
+    }
+    const done = writer.finish()
+    match done {
+        None: noBytes()
+        Some(value): value
+    }
+}
+
+// Stores the value of one of the options a client reads.
+fn keepOption(&message dhcpMessage, code u64, data bytes.Bytes, start u64, size u64) void {
+    if code == 1 {
+        message.subnet = joined(message.subnet, data, start, size)
+    }
+    if code == 3 {
+        message.router = joined(message.router, data, start, size)
+    }
+    if code == 6 {
+        message.dns = joined(message.dns, data, start, size)
+    }
+    if code == 51 {
+        message.leaseTime = joined(message.leaseTime, data, start, size)
+    }
+    if code == 54 {
+        message.server = joined(message.server, data, start, size)
+    }
+}
+
+// Reads a DHCP message, or says why it is not one.
+fn decodeMessage(data bytes.Bytes) Result<dhcpMessage, String> {
+    const length = sizeOfBytes(data)
+    if length < 240 || big32(data, 236) != 1669485411 return .Err("not a DHCP packet")
+    if octet(data, 2) > 16 return .Err("bad hardware address length")
+    var message = dhcpMessage {
+        op = octet(data, 0)
+        xid = big32(data, 4)
+        yiaddr = big32(data, 16)
+        kind = 0
+        subnet = noBytes()
+        router = noBytes()
+        dns = noBytes()
+        server = noBytes()
+        leaseTime = noBytes()
+    }
+    var kind = noBytes()
+    var index u64 = 240
+    while index < length {
+        const code = octet(data, index)
+        if code == 255 {
+            index = length
+            continue
+        }
+        if code == 0 {
+            index += 1
+            continue
+        }
+        if index + 1 >= length || index + 2 + octet(data, index + 1) > length {
+            return .Err("truncated DHCP option")
+        }
+        const size = octet(data, index + 1)
+        const start = index + 2
+        if code == 53 {
+            kind = joined(kind, data, start, size)
+        } else {
+            keepOption(&message, code, data, start, size)
+        }
+        index += 2 + size
+    }
+    if sizeOfBytes(kind) == 1 {
+        message.kind = octet(kind, 0)
+    }
+    .Ok(message)
+}
+
+// Counts the leading one bits of a mask, or returns zero for a mask whose
+// ones are not all in front.
+fn maskPrefix(mask u64) u64 {
+    var ones u64 = 0
+    var bit u64 = 2147483648
+    while bit != 0 && (mask & bit) != 0 {
+        ones += 1
+        bit = bit >> 1
+    }
+    if ones < 32 && ((mask << ones) & 4294967295) != 0 return 0
+    ones
+}
+
+// Returns the mask an address had in the days of address classes.
+fn defaultPrefix(address u64) u64 {
+    const first = address >> 24
+    if first < 128 return 8
+    if first < 192 return 16
+    if first < 224 return 24
+    0
+}
+
+// Keeps whole addresses of an option: four bytes each.
+fn wholeAddresses(data bytes.Bytes) own bytes.Bytes {
+    const size = sizeOfBytes(data) / 4 * 4
+    const kept = data.Slice(0, size) else {
+        return noBytes()
+    }
+    kept
+}
+
+// Reads the lease out of the server's acknowledgement.
+fn leaseFrom(message dhcpMessage) Result<Lease, String> {
+    if message.yiaddr == 0 return .Err("the server offered no address")
+    var prefix = defaultPrefix(message.yiaddr)
+    if sizeOfBytes(message.subnet) == 4 {
+        prefix = maskPrefix(big32(message.subnet, 0))
+    }
+    var router u64 = 0
+    if sizeOfBytes(message.router) >= 4 {
+        router = big32(message.router, 0)
+    }
+    var server u64 = 0
+    if sizeOfBytes(message.server) >= 4 {
+        server = big32(message.server, 0)
+    }
+    var seconds u64 = 0
+    if sizeOfBytes(message.leaseTime) == 4 {
+        seconds = big32(message.leaseTime, 0)
+    }
+    .Ok(Lease {
+        Address = message.yiaddr
+        Prefix = prefix
+        Router = router
+        DNS = wholeAddresses(message.dns)
+        Server = server
+        Seconds = seconds
+    })
+}
+
+// A network interface as the kernel numbers and addresses it.
+struct netInterface {
+    index u64
+    hardware own bytes.Bytes
+}
+
+// Reads one link message of the kernel: the index of the interface, its
+// name and its hardware address. Returns the interface when it has the
+// wanted name.
+fn linkNamed(message bytes.Bytes, start u64, length u64, name String) Option<netInterface> {
+    if length < 32 return .None
+    const index = little32(message, start + 20)
+    var hardware = noBytes()
+    var found = false
+    var offset = start + 32
+    while offset + 4 <= start + length {
+        const size = octet(message, offset) + octet(message, offset + 1) * 256
+        const kind = octet(message, offset + 2) + octet(message, offset + 3) * 256
+        if size < 4 || offset + size > start + length return .None
+        if kind == 1 {
+            const address = message.Slice(offset + 4, offset + size) else {
+                return .None
+            }
+            hardware = address
+        }
+        if kind == 3 {
+            const label = message.Slice(offset + 4, offset + size - 1) else {
+                return .None
+            }
+            const printed = label.Text() else {
+                return .None
+            }
+            found = printed == name
+        }
+        offset += (size + 3) / 4 * 4
+    }
+    if !found return .None
+    .Some(netInterface { index = index hardware = hardware })
+}
+
+// Asks the kernel for its interfaces and returns the one of that name.
+fn interfaceNamed(name String) Result<netInterface, String> {
+    const missing = "route ip+net: no such network interface"
+    const socket = linux.RouteSocket() else error {
+        return .Err("route ip+net: " + kernelError(error))
+    }
+    const opened = newOctetWriter(32)
+    var writer = match opened {
+        None: {
+            return .Err("out of memory")
+        }
+        Some(found): found
+    }
+    writer.putLittle32(32)
+    writer.putLittle16(18)
+    writer.putLittle16(769)
+    writer.putLittle32(1)
+    writer.putLittle32(0)
+    writer.putZeros(16)
+    const request = writer.finish()
+    const asking = match request {
+        None: {
+            return .Err("out of memory")
+        }
+        Some(found): found
+    }
+    socket.Send(asking) else error {
+        return .Err("route ip+net: " + kernelError(error))
+    }
+    var more = true
+    while more {
+        const batch = socket.Receive(65536, 5000) else error {
+            return .Err(missing)
+        }
+        const total = sizeOfBytes(batch)
+        var offset u64 = 0
+        while offset + 16 <= total {
+            const length = little32(batch, offset)
+            const kind = octet(batch, offset + 4) + octet(batch, offset + 5) * 256
+            if length < 16 || offset + length > total return .Err(missing)
+            if kind == 3 || kind == 2 {
+                more = false
+            }
+            if kind == 16 {
+                const link = linkNamed(batch, offset, length, name)
+                match link {
+                    Some(found): {
+                        return .Ok(found)
+                    }
+                    None: {}
+                }
+            }
+            offset += (length + 3) / 4 * 4
+        }
+        if total == 0 {
+            more = false
+        }
+    }
+    .Err(missing)
+}
+
+fn numberIn(value String) u64 {
+    var out u64 = 0
+    var index u64 = 0
+    const trimmed = bootkit.Trim(value)
+    while index < text.ByteLen(trimmed) {
+        const code = bootkit.ByteAt(trimmed, index)
+        if code < 48 || code > 57 return 0
+        out = out * 10 + (code - 48)
+        index += 1
+    }
+    out
+}
+
+fn milliseconds() u64 {
+    time.MonotonicNow().Nanoseconds() / 1000000
+}
+
+// Reads a datagram as the answer of a server to the exchange with the
+// given id, or as nothing when it is anything else.
+fn replyIn(datagram bytes.Bytes, xid u64) Option<dhcpMessage> {
+    const payload = udpPayload(datagram, 68)
+    match payload {
+        None: .None
+        Some(body): {
+            const message = decodeMessage(body) else {
+                return .None
+            }
+            if message.op != 2 || message.xid != xid return .None
+            .Some(message)
+        }
+    }
+}
+
+// Sends a request and waits for the answer of the wanted kind, asking
+// again up to five times with a longer wait each time.
+fn exchange(
+    socket linux.Socket,
+    packet bytes.Bytes,
+    xid u64,
+    wanted u64
+) Result<dhcpMessage, String> {
+    var attempt u64 = 0
+    while attempt < 5 {
+        socket.Send(packet) else error {
+            return .Err(kernelError(error))
+        }
+        const deadline = milliseconds() + (2 + attempt * 2) * 1000
+        var waiting = true
+        while waiting && milliseconds() < deadline {
+            const received = socket.Receive(2048, deadline - milliseconds())
+            const datagram = match received {
+                Ok(found): found
+                Err(error): {
+                    waiting = false
+                    continue
+                }
+            }
+            const reply = replyIn(datagram, xid)
+            match reply {
+                None: {}
+                Some(message): {
+                    if message.kind == wanted return .Ok(message)
+                    if message.kind == 6 return .Err("the server refused the request")
+                }
+            }
+        }
+        attempt += 1
+    }
+    .Err("no answer from a DHCP server")
+}
+
+// Asks the DHCP server on an interface for an address.
+fn acquireLease(name String) Result<Lease, String> {
+    const found = interfaceNamed(name) else reason {
+        return .Err(reason)
+    }
+    const index = i32.From(found.index) else {
+        return .Err("route ip+net: no such network interface")
+    }
+    const socket = linux.PacketSocket(index) else error {
+        return .Err(kernelError(error))
+    }
+    const random = bytes.Random(4) else {
+        return .Err("no random numbers")
+    }
+    const xid = big32(random, 0)
+    const none = noBytes()
+    const discover = encodeRequest(xid, found.hardware, 0, none)
+    const first = match discover {
+        None: {
+            return .Err("out of memory")
+        }
+        Some(packet): udpPacket(packet, 68, 67)
+    }
+    const asking = match first {
+        None: {
+            return .Err("out of memory")
+        }
+        Some(packet): packet
+    }
+    const offer = exchange(socket, asking, xid, 2) else reason {
+        return .Err("dhcp on " + name + ": " + reason)
+    }
+    const request = encodeRequest(xid, found.hardware, offer.yiaddr, offer.server)
+    const second = match request {
+        None: {
+            return .Err("out of memory")
+        }
+        Some(packet): udpPacket(packet, 68, 67)
+    }
+    const confirming = match second {
+        None: {
+            return .Err("out of memory")
+        }
+        Some(packet): packet
+    }
+    const acknowledged = exchange(socket, confirming, xid, 5) else reason {
+        return .Err("dhcp on " + name + ": " + reason)
+    }
+    leaseFrom(acknowledged)
+}
+
+// Renders the name servers of a lease as resolver lines.
+fn resolverLines(lease Lease) String {
+    var out = ""
+    var index u64 = 0
+    while index + 4 <= sizeOfBytes(lease.DNS) {
+        out += "nameserver " + dotted(big32(lease.DNS, index)) + "\n"
+        index += 4
+    }
+    out
+}
+
+// Puts the leased address and default route on the interface and writes
+// the name servers where the resolver reads them.
+fn configureLease(name String, lease Lease, resolver String) Result<void, String> {
+    const found = interfaceNamed(name) else reason {
+        return .Err(reason)
+    }
+    const prefix = format.U64(lease.Prefix)
+    addAddress(found.index, lease.Address, lease.Prefix) else reason {
+        return .Err(
+            "address " + dotted(lease.Address) + "/" + prefix + " on " + name + ": " + reason
+        )
+    }
+    if lease.Router != 0 {
+        addDefaultRoute(found.index, lease.Router) else reason {
+            return .Err("route via " + dotted(lease.Router) + ": " + reason)
+        }
+    }
+    const lines = resolverLines(lease)
+    if lines != "" && resolver != "" {
+        if !bootkit.WritesText(resolver, lines) {
+            return .Err("open " + resolver + ": permission denied")
+        }
+    }
+    .Ok
+}

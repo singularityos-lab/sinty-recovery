@@ -1,0 +1,357 @@
+package sinty.recovery
+
+import bootkit
+import linux
+import std.format
+import std.fs
+import std.json
+import std.parse
+import std.text
+
+// The owner's consent to unlock the bootloader, kept on the ESP.
+struct unlockFlag {
+    armed bool
+    count i64
+    ownerUser i64
+    // Holds `verity-off` once the unlock has started, empty before.
+    phase String
+}
+
+fn verityOffPhase() String {
+    "verity-off"
+}
+
+fn unlockFlagPath(config Config) String {
+    config.Dirs.ESP + "/state/unlock-armed"
+}
+
+fn noUnlockFlag() unlockFlag {
+    unlockFlag { armed = false count = 0 ownerUser = 0 phase = "" }
+}
+
+fn numberField(&object json.Object, name String) i64 {
+    const value = object.Take(name)
+    match value {
+        None: 0
+        Some(found): match found {
+            Number(spelling): {
+                const number = parse.I64(spelling) else {
+                    return 0
+                }
+                number
+            }
+            _: 0
+        }
+    }
+}
+
+fn readUnlockFlag(config Config) unlockFlag {
+    const content = fs.ReadTextSync(unlockFlagPath(config), 4096) else {
+        return noUnlockFlag()
+    }
+    const parsed = json.Parse(content) else {
+        return noUnlockFlag()
+    }
+    match parsed {
+        Object(found): {
+            var object = found
+            var flag = noUnlockFlag()
+            const armed = object.Take("armed")
+            match armed {
+                Some(value): match value {
+                    Bool(set): {
+                        flag.armed = set
+                    }
+                    _: {}
+                }
+                None: {}
+            }
+            flag.count = numberField(&object, "count")
+            flag.ownerUser = numberField(&object, "owner_uid")
+            const phase = object.Take("phase")
+            match phase {
+                Some(value): match value {
+                    Text(name): {
+                        flag.phase = name
+                    }
+                    _: {}
+                }
+                None: {}
+            }
+            flag
+        }
+        _: noUnlockFlag()
+    }
+}
+
+fn renderUnlockFlag(flag unlockFlag) String {
+    var out = "{\"armed\":" + format.Bool(flag.armed) + ",\"count\":" + format.I64(flag.count)
+    if flag.ownerUser != 0 {
+        out += ",\"owner_uid\":" + format.I64(flag.ownerUser)
+    }
+    if flag.phase != "" {
+        out += ",\"phase\":" + bootkit.QuoteJSON(flag.phase)
+    }
+    out + "}"
+}
+
+fn writeUnlockFlag(config Config, flag unlockFlag) Result<void, String> {
+    const path = unlockFlagPath(config)
+    const directory = parentOf(path)
+    fs.CreateDirectory(directory) else {
+        return .Err("prepare ESP state dir: mkdir " + directory + ": input/output error")
+    }
+    const staged = path + ".tmp"
+    if !bootkit.WritesText(staged, renderUnlockFlag(flag)) {
+        return .Err("write " + staged + ": input/output error")
+    }
+    linux.ChangeMode(staged, 420) else {
+        return .Err("chmod " + staged + ": operation not permitted")
+    }
+    linux.SyncPath(staged) else {
+        return .Err("sync " + staged + ": input/output error")
+    }
+    fs.Replace(staged, path) else {
+        return .Err("rename " + staged + ": input/output error")
+    }
+    syncDirectory(directory)
+}
+
+// Clears the consent, counting the unlock when one had started.
+fn finalizeUnlockFlag(config Config, flag unlockFlag) Result<void, String> {
+    var done = unlockFlag {
+        armed = false
+        count = flag.count
+        ownerUser = 0
+        phase = ""
+    }
+    if flag.phase != "" {
+        done.count += 1
+    }
+    writeUnlockFlag(config, done)
+}
+
+// What the lock screen shows.
+struct LockState {
+    Locked bool
+    UnlockArmed bool
+    UnlockCount i64
+}
+
+// Reads the lock state. A bootloader that reads as unlocked while an unlock
+// was in progress closes that unlock.
+fn lockState(config Config, tool String) LockState {
+    var locked = true
+    const bit = readLockBit(tool)
+    match bit {
+        Ok(value): {
+            locked = value
+        }
+        Err(reason): {}
+    }
+    var flag = readUnlockFlag(config)
+    if !locked && flag.armed && flag.phase == verityOffPhase() {
+        // A failure here leaves the flag as it is, to be closed next time.
+        discard finalizeUnlockFlag(config, flag)
+        flag = readUnlockFlag(config)
+    }
+    LockState {
+        Locked = locked
+        UnlockArmed = flag.armed && flag.ownerUser >= 1000
+        UnlockCount = flag.count
+    }
+}
+
+// The outcome of a lock operation, with the sentence to show.
+struct Verdict {
+    Ok bool
+    Message String
+}
+
+fn refused(message String) Verdict {
+    Verdict { Ok = false Message = text.Copy(message) }
+}
+
+fn done(message String) Verdict {
+    Verdict { Ok = true Message = text.Copy(message) }
+}
+
+// Records or clears the owner's consent to unlock the bootloader.
+fn armUnlock(config Config, tool String, armed bool, owner i64) Verdict {
+    var flag = readUnlockFlag(config)
+    if armed {
+        if owner < 1000 {
+            return refused("The owner account could not be recorded. Nothing was changed.")
+        }
+        if flag.armed && flag.phase != "" {
+            return refused("The existing unlock transaction must finish in recovery.")
+        }
+        flag.armed = true
+        flag.ownerUser = owner
+        flag.phase = ""
+    } else {
+        if flag.phase != "" {
+            const bit = readLockBit(tool)
+            const locked = match bit {
+                Ok(value): value
+                Err(reason): true
+            }
+            if locked {
+                return refused("The unlock transaction has started and must finish in recovery.")
+            }
+            const finalized = finalizeUnlockFlag(config, flag)
+            match finalized {
+                Ok: {
+                    return done("Bootloader unlock transaction finalized.")
+                }
+                Err(reason): {
+                    return refused("cannot finalize unlock consent: " + reason)
+                }
+            }
+        }
+        flag.armed = false
+        flag.ownerUser = 0
+        flag.phase = ""
+    }
+    const written = writeUnlockFlag(config, flag)
+    match written {
+        Ok: {}
+        Err(reason): {
+            return refused("cannot write consent flag: " + reason)
+        }
+    }
+    if armed return done("Bootloader unlock is armed. Reboot into recovery to confirm.")
+    done("Bootloader unlock consent cleared.")
+}
+
+fn validPIN(pin String) bool {
+    const size = text.ByteLen(pin)
+    if size < 4 || size > 256 return false
+    var index u64 = 0
+    while index < size {
+        const code = bootkit.ByteAt(pin, index)
+        if code == 13 || code == 10 return false
+        index += 1
+    }
+    true
+}
+
+fn sameConsent(current unlockFlag, flag unlockFlag) bool {
+    current.armed && current.ownerUser == flag.ownerUser && current.phase == ""
+}
+
+// Starts the unlock: checks the owner's PIN, turns verified boot off and
+// records that the unlock has started. Returns why it stopped, or nothing.
+fn beginUnlock(config Config, tool String, flag unlockFlag, pin String) String {
+    if !validPIN(pin) return "Enter the owner's PIN. Nothing was changed."
+    const checked = verifyPIN(tool, flag.ownerUser, pin)
+    const valid = match checked {
+        Ok(value): value
+        Err(reason): {
+            return "The owner's PIN could not be checked. Nothing was changed."
+        }
+    }
+    if !valid return "Incorrect PIN. Nothing was changed."
+    if !sameConsent(readUnlockFlag(config), flag) {
+        return "The unlock consent changed. Nothing was changed."
+    }
+    const validated = validateDataDir(config, true)
+    match validated {
+        Ok: {}
+        Err(reason): {
+            return "unlock: validate data wipe: " + reason
+        }
+    }
+    const disabled = keyCommand(tool, "disable-verity")
+    match disabled {
+        Ok: {}
+        Err(reason): {
+            return "unlock: disable verity: " + reason
+        }
+    }
+    const state = readVerityOff(tool)
+    const off = match state {
+        Ok(value): value
+        Err(reason): false
+    }
+    if !off {
+        return "The TPM did not confirm the unlock transaction. User data was not erased."
+    }
+    var current = readUnlockFlag(config)
+    if !sameConsent(current, flag) {
+        return "The unlock consent changed before the transaction was recorded. " +
+            "User data was not erased."
+    }
+    current.phase = verityOffPhase()
+    const recorded = writeUnlockFlag(config, current)
+    match recorded {
+        Ok: ""
+        Err(reason): "unlock: record transaction: " + reason
+    }
+}
+
+// Erases the user data and marks the bootloader unlocked.
+fn finishUnlock(config Config, tool String) Verdict {
+    const prepared = prepareDataWipe(config, true)
+    match prepared {
+        Ok: {}
+        Err(reason): {
+            return refused("unlock: prepare data wipe: " + reason)
+        }
+    }
+    const wiped = keyCommand(tool, "wipe-var")
+    match wiped {
+        Ok: {}
+        Err(reason): {
+            return refused("unlock: wipe user data: " + reason)
+        }
+    }
+    const finished = finishDataWipe(config, true)
+    match finished {
+        Ok: {}
+        Err(reason): {
+            return refused("unlock: finish data wipe: " + reason)
+        }
+    }
+    const set = keyCommand(tool, "set-unlock")
+    match set {
+        Ok: {}
+        Err(reason): {
+            return refused("unlock: set lock bit: " + reason)
+        }
+    }
+    const finalized = finalizeUnlockFlag(config, readUnlockFlag(config))
+    match finalized {
+        Ok: done("Bootloader unlocked. This device will warn at every boot.")
+        Err(reason): done("Bootloader unlocked. Consent cleanup will retry automatically.")
+    }
+}
+
+// Unlocks the bootloader after the owner typed UNLOCK and their PIN. Every
+// refusal says whether anything was changed.
+fn unlockBootloader(config Config, tool String, confirm String, pin String) Verdict {
+    if confirm != "UNLOCK" return refused("The device refused the unlock request.")
+    const flag = readUnlockFlag(config)
+    if !flag.armed || flag.ownerUser < 1000 {
+        return refused("Unlocking must first be allowed by the owner, from the running system.")
+    }
+    if flag.phase == verityOffPhase() {
+        const state = readVerityOff(tool)
+        const off = match state {
+            Ok(value): value
+            Err(reason): false
+        }
+        if !off {
+            return refused(
+                "The pending unlock transaction could not be verified. Nothing was changed."
+            )
+        }
+        return finishUnlock(config, tool)
+    }
+    if flag.phase != "" {
+        return refused("The pending unlock transaction is invalid. Nothing was changed.")
+    }
+    const stopped = beginUnlock(config, tool, flag, pin)
+    if stopped != "" return refused(stopped)
+    finishUnlock(config, tool)
+}

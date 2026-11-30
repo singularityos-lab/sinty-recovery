@@ -1,0 +1,108 @@
+package sinty.recovery
+
+import bootkit
+import std.env
+import std.format
+import std.text
+
+// Finds a program by name on the search path, as a shell would. A name
+// with a slash is used as it is.
+fn findProgram(name String) String {
+    const slash = text.Find(name, "/")
+    match slash {
+        Some(index): {
+            return text.Copy(name)
+        }
+        None: {}
+    }
+    var search = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    const configured = env.Get("PATH")
+    match configured {
+        Ok(found): match found {
+            Some(value): {
+                search = text.Copy(value)
+            }
+            None: {}
+        }
+        Err(error): {}
+    }
+    var rest = cut(search, ":")
+    while rest.before != "" || rest.found {
+        const candidate = rest.before + "/" + name
+        if rest.before != "" && isRegular(candidate) return candidate
+        rest = cut(rest.after, ":")
+    }
+    text.Copy(name)
+}
+
+// What the key tool printed and how it ended.
+struct keyRun {
+    exitCode i32
+    output String
+}
+
+// Runs the key tool with the given arguments and the given text on its
+// standard input.
+fn runKeyTool(tool String, arguments [String], input String) Result<keyRun, String> {
+    const program = findProgram(tool)
+    if !isRegular(program) {
+        return .Err("exec: \"" + tool + "\": executable file not found in $PATH")
+    }
+    const ran = bootkit.RunWithInput(program, arguments, input)
+    if ran.ExitCode < 0 {
+        return .Err("exec: \"" + tool + "\": executable file not found in $PATH")
+    }
+    .Ok(keyRun { exitCode = ran.ExitCode output = text.Copy(ran.Output) })
+}
+
+// Runs a command of the key tool that only succeeds or fails.
+fn keyCommand(tool String, command String) Result<void, String> {
+    const ran = runKeyTool(tool, [text.Copy(command)], "") else reason {
+        return .Err("sintykey " + command + ": " + reason + ": ")
+    }
+    if ran.exitCode != 0 {
+        return .Err(
+            "sintykey " + command + ": exit status " + format.I32(ran.exitCode) + ": " +
+            bootkit.Trim(ran.output)
+        )
+    }
+    .Ok
+}
+
+// Asks the key tool whether the bootloader is locked. Nothing readable
+// counts as an error, which callers take as locked.
+fn readLockBit(tool String) Result<bool, String> {
+    const ran = runKeyTool(tool, ["lock-state"], "") else reason {
+        return .Err("sintykey lock-state: " + reason)
+    }
+    if ran.exitCode != 0 return .Err("sintykey lock-state: exit status")
+    var rest = cut(ran.output, "\n")
+    while rest.before != "" || rest.found {
+        const line = bootkit.Trim(rest.before)
+        if text.StartsWith(line, "locked=") return .Ok(line == "locked=true")
+        rest = cut(rest.after, "\n")
+    }
+    .Err("sintykey lock-state: no locked= line in output")
+}
+
+// Asks the key tool whether verified boot has been turned off.
+fn readVerityOff(tool String) Result<bool, String> {
+    const ran = runKeyTool(tool, ["verity-state"], "") else reason {
+        return .Err("sintykey verity-state: " + reason)
+    }
+    if ran.exitCode != 0 return .Err("sintykey verity-state: exit status")
+    const state = bootkit.Trim(ran.output)
+    if state == "verity=off" return .Ok(true)
+    if state == "verity=on" return .Ok(false)
+    .Err("sintykey verity-state: invalid output")
+}
+
+// Asks the key tool to check the PIN of an account. A tool that runs and
+// refuses means a wrong PIN; a tool that cannot run is an error.
+fn verifyPIN(tool String, user i64, pin String) Result<bool, String> {
+    const arguments = ["verify-pin", "--uid", format.I64(user)]
+    const ran = runKeyTool(tool, arguments, pin + "\n") else reason {
+        return .Err(reason)
+    }
+    .Ok(ran.exitCode == 0)
+}

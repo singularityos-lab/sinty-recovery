@@ -3,12 +3,13 @@
 ```bash
 git clone https://github.com/singularityos-lab/sinty-recovery
 cd sinty-recovery
-go build ./...
-go test ./...
+git submodule update --init deps/sinty-initramfs
+make build
+make test
 ```
 
-The Go code depends on the Atom Loops library through its public `atom` package,
-pinned in `go.mod`.
+The code depends on the `bootkit` package of sinty-initramfs, pinned as the
+submodule under `deps/`.
 
 ## Guidelines
 

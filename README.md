@@ -8,7 +8,7 @@ one, with no desktop and no ethernet.
 ## What it does
 
 - Brings up wifi with no NetworkManager and no compositor: it talks
-  wpa_supplicant's control interface directly and leases with udhcpc.
+  wpa_supplicant's control interface directly and takes its own DHCP lease.
 - Reinstall: fetch a signed image from the update URL, verify it end to end with
   the recovery's embedded ROOT key, stage it and point the boot-state at it.
 - Repair: roll back to last_known_good with no network.
@@ -19,12 +19,18 @@ one, with no desktop and no ethernet.
 ## Build
 
 ```sh
-go build ./...
-go build -o atom-recovery ./cmd/atom-recovery
+git submodule update --init deps/sinty-initramfs
+make build            # ./atom-recovery and ./sinty-pind
+make test
+make check            # format and lint
 ```
 
-It depends on the Atom Loops library (the staging and verification pipeline and
-the deployment WAL) through its public `atom` package.
+Written in [Foundation](https://lang.foundation). Requires the Foundation SDK
+1.0.0, Foundation Build and the OpenSSL development files. The boot and
+deployment logic is the `bootkit` package of
+[sinty-initramfs](https://github.com/singularityos-lab/sinty-initramfs), a
+submodule under `deps/`; the `download` and `linux` packages come from the
+Foundation registry.
 
 ## Local API
 

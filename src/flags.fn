@@ -1,0 +1,83 @@
+package sinty.recovery
+
+import bootkit
+import std.text
+
+// The options given on the command line, by name.
+struct Flags {
+    names bootkit.Names
+    values bootkit.Names
+    // Holds what is wrong with the command line, or is empty.
+    Problem String
+
+    // Returns the value given for an option, or its default.
+    fn Value(self, name String, missing String) String {
+        const index = self.names.Find(name)
+        if index < 0 return text.Copy(missing)
+        self.values.At(index)
+    }
+
+    // Reports whether a switch was given, and not as `false`.
+    fn Enabled(self, name String) bool {
+        const index = self.names.Find(name)
+        if index < 0 return false
+        const value = self.values.At(index)
+        value != "false" && value != "0"
+    }
+}
+
+fn switchOption(name String) bool {
+    name == "runtime"
+}
+
+fn knownOption(name String) bool {
+    const options = " iface wal data-dir manifest-url revocation-url root-pub rootfs-dir " +
+        "esp-dir loader-image loader-sig mode socket runtime owner-uid socket-group " +
+        "data-broken from rescue-dir sintykey "
+    const found = text.Find(options, " " + name + " ")
+    match found {
+        None: false
+        Some(index): true
+    }
+}
+
+// Strips the one or two dashes that introduce an option.
+fn optionName(argument String) String {
+    const body = bootkit.Slice(argument, 1, text.ByteLen(argument))
+    if text.StartsWith(body, "-") return bootkit.Slice(body, 1, text.ByteLen(body))
+    body
+}
+
+// Reads options written as `-name value`, `-name=value` or with two dashes.
+// Reading stops at the first argument that is not an option.
+fn ParseFlags(args [String]) Flags {
+    var flags = Flags { names = bootkit.NoNames() values = bootkit.NoNames() Problem = "" }
+    var index usize = 0
+    while index < len(args) {
+        const argument = args[index] + ""
+        index += 1
+        if !text.StartsWith(argument, "-") || argument == "-" return flags
+        const body = optionName(argument)
+        if body == "" return flags
+        const pair = cut(body, "=")
+        if !knownOption(pair.before) {
+            flags.Problem = "flag provided but not defined: -" + pair.before
+            return flags
+        }
+        var value = text.Copy(pair.after)
+        if !pair.found && switchOption(pair.before) {
+            value = "true"
+        }
+        if !pair.found && !switchOption(pair.before) {
+            if index >= len(args) {
+                flags.Problem = "flag needs an argument: -" + pair.before
+                return flags
+            }
+            value = args[index] + ""
+            index += 1
+        }
+        flags.names.Append(text.Copy(pair.before))
+        flags.values.Append($value)
+    }
+    flags
+}

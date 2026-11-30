@@ -1,4 +1,6 @@
 /atom-recovery
-*.test
-/dist/
 /sinty-pind
+/dist/
+/.foundation/
+**/.foundation/
+/build/

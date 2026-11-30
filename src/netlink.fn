@@ -1,0 +1,144 @@
+package sinty.recovery
+
+import linux
+import std.bytes
+import std.format
+
+fn errnoText(code u64) String {
+    if code == 1 return "operation not permitted"
+    if code == 13 return "permission denied"
+    if code == 17 return "file exists"
+    if code == 19 return "no such device"
+    if code == 22 return "invalid argument"
+    if code == 100 return "network is down"
+    if code == 101 return "network is unreachable"
+    "errno " + format.U64(code)
+}
+
+// Writes one route attribute: its length, its type, its value, padded to
+// four bytes.
+fn putAttribute(&writer octetWriter, kind u64, value u64, size u64) void {
+    writer.putLittle16(4 + size)
+    writer.putLittle16(kind)
+    if size == 4 {
+        writer.putBig32(value)
+    }
+}
+
+// Sends one request to the kernel and returns the error number it answers
+// with, zero for success.
+fn routeRequest(kind u64, flags u64, body bytes.Bytes) Result<u64, String> {
+    const socket = linux.RouteSocket() else error {
+        return .Err(kernelError(error))
+    }
+    const length = sizeOfBytes(body) + 16
+    const opened = newOctetWriter(length)
+    var writer = match opened {
+        None: {
+            return .Err("out of memory")
+        }
+        Some(found): found
+    }
+    writer.putLittle32(length)
+    writer.putLittle16(kind)
+    writer.putLittle16(flags | 1 | 4)
+    writer.putLittle32(1)
+    writer.putLittle32(0)
+    writer.putBytes(body)
+    const message = writer.finish()
+    const request = match message {
+        None: {
+            return .Err("out of memory")
+        }
+        Some(found): found
+    }
+    socket.Send(request) else error {
+        return .Err(kernelError(error))
+    }
+    const reply = socket.Receive(4096, 5000) else error {
+        return .Err(kernelError(error))
+    }
+    if sizeOfBytes(reply) < 20 || octet(reply, 4) + octet(reply, 5) * 256 != 2 {
+        return .Err("unexpected netlink reply")
+    }
+    const code = little32(reply, 16)
+    if code == 0 return .Ok(0)
+    .Ok(4294967296 - code)
+}
+
+// Builds the request that puts an IPv4 address on an interface.
+fn addressBody(index u64, address u64, prefix u64) Option<own bytes.Bytes> {
+    const opened = newOctetWriter(64)
+    var writer = match opened {
+        None: {
+            return .None
+        }
+        Some(found): found
+    }
+    var mask u64 = 0
+    if prefix > 0 {
+        mask = (4294967295 << (32 - prefix)) & 4294967295
+    }
+    writer.put(2)
+    writer.put(prefix)
+    writer.put(0)
+    writer.put(0)
+    writer.putLittle32(index)
+    putAttribute(&writer, 2, address, 4)
+    putAttribute(&writer, 1, address, 4)
+    putAttribute(&writer, 4, address | (mask ^ 4294967295), 4)
+    writer.finish()
+}
+
+fn addAddress(index u64, address u64, prefix u64) Result<void, String> {
+    const body = addressBody(index, address, prefix)
+    const request = match body {
+        None: {
+            return .Err("out of memory")
+        }
+        Some(found): found
+    }
+    const code = routeRequest(20, 1280, request) else reason {
+        return .Err(reason)
+    }
+    if code == 0 || code == 17 return .Ok
+    .Err(errnoText(code))
+}
+
+// Builds the request that sends everything through a gateway.
+fn routeBody(index u64, gateway u64) Option<own bytes.Bytes> {
+    const opened = newOctetWriter(64)
+    var writer = match opened {
+        None: {
+            return .None
+        }
+        Some(found): found
+    }
+    writer.put(2)
+    writer.putZeros(3)
+    writer.put(254)
+    writer.put(3)
+    writer.put(0)
+    writer.put(1)
+    writer.putZeros(4)
+    putAttribute(&writer, 5, gateway, 4)
+    writer.putLittle16(8)
+    writer.putLittle16(4)
+    writer.putLittle32(index)
+    writer.finish()
+}
+
+fn addDefaultRoute(index u64, gateway u64) Result<void, String> {
+    const body = routeBody(index, gateway)
+    const request = match body {
+        None: {
+            return .Err("out of memory")
+        }
+        Some(found): found
+    }
+    const code = routeRequest(24, 1280, request) else reason {
+        return .Err(reason)
+    }
+    if code == 0 return .Ok
+    .Err(errnoText(code))
+}

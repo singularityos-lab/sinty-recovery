@@ -1,0 +1,359 @@
+package sinty.pind
+
+import bootkit
+import linux
+import std.format
+import std.fs
+import std.io
+import std.net
+import std.parse
+import std.text
+import std.time
+
+fn log(message String) void {
+    // Nothing can be done about a standard error that cannot be written.
+    discard io.WriteStderrText(message + "\n")
+}
+
+// How long a client may take to send its lines.
+fn patience() time.Duration {
+    time.Seconds(150)
+}
+
+// What reading a line leaves: the stream to read on, and the line without
+// its end, or nothing when the client sent no whole line.
+struct lineRead {
+    reader own net.TcpReader
+    line Option<String>
+}
+
+task readLine($stream own net.TcpReader) lineRead {
+    const deadline = net.DeadlineAfter(patience()) else {
+        return lineRead { reader = stream line = .None }
+    }
+    const reading = spawn net.ReadLineLimitedUntil($stream, 4096, deadline)
+    const outcome = $reading.wait()
+    const net.ReadLineOutcome { Reader Value } = outcome
+    const read = Value else {
+        return lineRead { reader = Reader line = .None }
+    }
+    match read {
+        None: lineRead { reader = Reader line = .None }
+        Some(content): lineRead { reader = Reader line = .Some(trimEnd(content)) }
+    }
+}
+
+// Drops the line end a client sent.
+fn trimEnd(value String) String {
+    var end = text.ByteLen(value)
+    while end > 0 && lineEnd(bootkit.ByteAt(value, end - 1)) {
+        end -= 1
+    }
+    bootkit.Slice(value, 0, end)
+}
+
+fn lineEnd(code u64) bool {
+    code == 10 || code == 13
+}
+
+// Finds the failure code a key tool prints, as in `security-key-not-found`.
+fn keyFailure(errors String) String {
+    const marker = "security-key-"
+    const found = text.Find(errors, marker)
+    match found {
+        None: ""
+        Some(start): {
+            var end = start + text.ByteLen(marker)
+            const first = end
+            while end < text.ByteLen(errors) && codeLetter(bootkit.ByteAt(errors, end)) {
+                end += 1
+            }
+            if end == first return ""
+            bootkit.Slice(errors, start, end)
+        }
+    }
+}
+
+fn codeLetter(code u64) bool {
+    (code >= 97 && code <= 122) || code == 45
+}
+
+// How a call of the key tool ended.
+struct keyOutcome {
+    ok bool
+    output String
+    // Holds the failure code the tool named, or is empty.
+    failure String
+}
+
+// Runs the key tool. What it prints on standard error is passed on to the
+// log of this service.
+fn runKey(tool String, input String, arguments [String]) keyOutcome {
+    const ran = bootkit.Capture(tool, arguments, input)
+    const bootkit.Captured { ExitCode Stdout Stderr } = ran
+    if Stderr != "" {
+        // The log is best effort.
+        discard io.WriteStderrText(Stderr)
+    }
+    var output = ""
+    const printed = Stdout.Text()
+    match printed {
+        Ok(content): {
+            output = content
+        }
+        Err(error): {}
+    }
+    if ExitCode == 0 return keyOutcome { ok = true output = output failure = "" }
+    keyOutcome { ok = false output = output failure = keyFailure(Stderr) }
+}
+
+// Says why a call failed: with the code of the key tool when it named one,
+// with a general sentence otherwise.
+fn failure(outcome keyOutcome, fallback String) String {
+    if outcome.failure != "" return "FAIL: " + outcome.failure + "\n"
+    "FAIL: " + fallback + "\n"
+}
+
+fn isNumber(value String) bool {
+    const number = parse.I64(value)
+    match number {
+        Ok(found): true
+        Err(error): false
+    }
+}
+
+// Lists the security keys of an account, one `KEY` line each.
+fn listKeys(tool String, user String) String {
+    const listed = runKey(tool, "", ["security-keys", "--uid", text.Copy(user)])
+    if !listed.ok return "FAIL: cannot list the security keys\n"
+    var out = ""
+    var start u64 = 0
+    var index u64 = 0
+    const table = bootkit.Trim(listed.output)
+    const size = text.ByteLen(table)
+    while index <= size {
+        if index == size || bootkit.ByteAt(table, index) == 10 {
+            const line = bootkit.Slice(table, start, index)
+            if line != "" {
+                out += "KEY " + line + "\n"
+            }
+            start = index + 1
+        }
+        index += 1
+    }
+    out + "OK\n"
+}
+
+// What serving a request leaves: the stream, and the answer to write.
+struct served {
+    reader own net.TcpReader
+    answer String
+}
+
+fn lineOr(line Option<String>) String {
+    match line {
+        None: ""
+        Some(content): text.Copy(content)
+    }
+}
+
+fn present(line Option<String>) bool {
+    match line {
+        None: false
+        Some(content): true
+    }
+}
+
+task addKey($stream own net.TcpReader, $tool String, $user String) served {
+    const first = spawn readLine($stream)
+    const one = $first.wait()
+    const lineRead { reader as afterPin line as pin } = one
+    const second = spawn readLine($afterPin)
+    const two = $second.wait()
+    const lineRead { reader as afterName line as name } = two
+    const third = spawn readLine($afterName)
+    const three = $third.wait()
+    const lineRead { reader line as devicePin } = three
+    const complete = present(pin) && present(name) && present(devicePin)
+    if !complete || bootkit.Trim(lineOr(name)) == "" {
+        return served { reader = reader answer = "FAIL: protocol\n" }
+    }
+    const input = lineOr(pin) + "\n" + lineOr(devicePin) + "\n"
+    const arguments = ["add-security-key", "--uid", text.Copy(user), "--name", lineOr(name)]
+    const added = runKey(tool, input, arguments)
+    if !added.ok {
+        const answer = failure(added, "PIN incorrect or the security key was not added")
+        return served { reader = reader answer = answer }
+    }
+    served { reader = reader answer = "OK\n" }
+}
+
+task removeKey($stream own net.TcpReader, $tool String, $user String) served {
+    const first = spawn readLine($stream)
+    const one = $first.wait()
+    const lineRead { reader as afterPin line as pin } = one
+    const second = spawn readLine($afterPin)
+    const two = $second.wait()
+    const lineRead { reader line as index } = two
+    if !present(pin) || !present(index) || !isNumber(lineOr(index)) {
+        return served { reader = reader answer = "FAIL: protocol\n" }
+    }
+    const arguments = [
+        "remove-security-key", "--uid", text.Copy(user), "--index", lineOr(index)
+    ]
+    const removed = runKey(tool, lineOr(pin) + "\n", arguments)
+    if !removed.ok {
+        const answer = failure(removed, "PIN incorrect or the security key was not removed")
+        return served { reader = reader answer = answer }
+    }
+    served { reader = reader answer = "OK\n" }
+}
+
+task changePin($stream own net.TcpReader, $tool String, $user String, $current String) served {
+    const reading = spawn readLine($stream)
+    const read = $reading.wait()
+    const lineRead { reader line as next } = read
+    if !present(next) {
+        const answer = "FAIL: protocol (send <current-PIN>\\n<new-PIN>\\n)\n"
+        return served { reader = reader answer = answer }
+    }
+    const wanted = lineOr(next)
+    if text.ByteLen(wanted) < 4 {
+        const answer = "FAIL: new PIN too short (minimum 4 characters)\n"
+        return served { reader = reader answer = answer }
+    }
+    const arguments = ["change-pin", "--uid", text.Copy(user)]
+    const changed = runKey(tool, current + "\n" + wanted + "\n", arguments)
+    if !changed.ok {
+        const answer = failure(changed, "current PIN incorrect or re-seal failed")
+        return served { reader = reader answer = answer }
+    }
+    served { reader = reader answer = "OK\n" }
+}
+
+// Serves one client: the first line names a request about security keys,
+// or is the current PIN of a PIN change.
+task serve($stream own net.TcpReader, $tool String, $user String) served {
+    const reading = spawn readLine($stream)
+    const read = $reading.wait()
+    const lineRead { reader line } = read
+    if !present(line) {
+        const answer = "FAIL: protocol (send <current-PIN>\\n<new-PIN>\\n)\n"
+        return served { reader = reader answer = answer }
+    }
+    const request = lineOr(line)
+    if request == "keys v1" {
+        return served { reader = reader answer = listKeys(tool, user) }
+    }
+    if request == "add-key v1" {
+        const adding = spawn addKey($reader, $tool, $user)
+        const added = $adding.wait()
+        return added
+    }
+    if request == "remove-key v1" {
+        const removing = spawn removeKey($reader, $tool, $user)
+        const removed = $removing.wait()
+        return removed
+    }
+    const changing = spawn changePin($reader, $tool, $user, $request)
+    const changed = $changing.wait()
+    changed
+}
+
+// Serves the client when its identity is known, and answers a refusal
+// otherwise.
+task answerFor($stream own net.TcpReader, $tool String, user i64) String {
+    if user < 0 {
+        discard stream
+        return "FAIL: cannot determine caller identity\n"
+    }
+    const serving = spawn serve($stream, $tool, format.I64(user))
+    const done = $serving.wait()
+    const served { reader answer } = done
+    discard reader
+    answer
+}
+
+fn peerOf(connection net.TcpConnection) i64 {
+    const peer = linux.PeerUser(net.ConnectionRuntimeHandle(connection)) else {
+        return -1
+    }
+    i64.From(peer)
+}
+
+task handle($connection own net.TcpConnection, $tool String) bool {
+    const user = peerOf(connection)
+    const pair = connection.Split() else {
+        return false
+    }
+    const net.StreamPair { Reader Writer } = pair
+    const answering = spawn answerFor($Reader, $tool, user)
+    const answer = $answering.wait()
+    const writing = spawn net.WriteAll($Writer, $answer)
+    const written = $writing.wait()
+    // A client that left before the answer has nothing to be told.
+    discard written
+    true
+}
+
+// Returns the value given for an option written `-name value`,
+// `-name=value` or with two dashes, or its default.
+fn option(args [String], name String, missing String) String {
+    var index usize = 0
+    while index < len(args) {
+        const argument = args[index] + ""
+        index += 1
+        if argument == "-" + name || argument == "--" + name {
+            if index < len(args) return args[index] + ""
+            return text.Copy(missing)
+        }
+        const short = "-" + name + "="
+        const long = "--" + name + "="
+        if text.StartsWith(argument, long) {
+            return bootkit.Slice(argument, text.ByteLen(long), text.ByteLen(argument))
+        }
+        if text.StartsWith(argument, short) {
+            return bootkit.Slice(argument, text.ByteLen(short), text.ByteLen(argument))
+        }
+    }
+    text.Copy(missing)
+}
+
+fn main(args [String]) i32 {
+    const socket = option(args, "socket", "/run/sinty-pind.sock")
+    const tool = option(args, "sintykey", "/usr/bin/sintykey")
+    // A socket left by a previous run would refuse the new listener.
+    discard fs.RemoveFile(socket)
+    const opened = net.ListenLocal(text.Copy(socket))
+    var listener = match opened {
+        Ok(found): found
+        Err(error): {
+            log("sinty-pind: listen " + socket + ": cannot bind the socket")
+            return 1
+        }
+    }
+    const shared = linux.ChangeMode(socket, 438)
+    match shared {
+        Ok: {}
+        Err(error): {
+            log("sinty-pind: chmod: " + linux.Describe(error))
+            return 1
+        }
+    }
+    log("sinty-pind: serving " + socket)
+    while true {
+        const accepting = spawn net.AcceptLocal($listener)
+        const outcome = $accepting.wait()
+        const net.LocalAcceptOutcome { Listener Value } = outcome
+        listener = Listener
+        match Value {
+            Err(error): {}
+            Ok(connection): {
+                const handling = spawn handle($connection, text.Copy(tool))
+                const handled = $handling.wait()
+                discard handled
+            }
+        }
+    }
+    0
+}

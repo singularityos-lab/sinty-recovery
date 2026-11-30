@@ -1,0 +1,152 @@
+package sinty.recovery
+
+import bootkit
+import std.bytes
+import std.format
+import std.text
+
+// Returns one byte of a buffer, or zero past its end.
+fn octet(data bytes.Bytes, index u64) u64 {
+    const value = data.At(index) else {
+        return 0
+    }
+    value
+}
+
+fn sizeOfBytes(data bytes.Bytes) u64 {
+    const size = data.Len() else {
+        return 0
+    }
+    size
+}
+
+// Reads two bytes as a number, most significant first.
+fn big16(data bytes.Bytes, index u64) u64 {
+    octet(data, index) * 256 + octet(data, index + 1)
+}
+
+// Reads four bytes as a number, most significant first.
+fn big32(data bytes.Bytes, index u64) u64 {
+    big16(data, index) * 65536 + big16(data, index + 2)
+}
+
+// Reads four bytes as a number, least significant first.
+fn little32(data bytes.Bytes, index u64) u64 {
+    octet(data, index) + octet(data, index + 1) * 256 + octet(data, index + 2) * 65536 +
+        octet(data, index + 3) * 16777216
+}
+
+// A buffer that grows a byte at a time. Writing past its capacity is
+// remembered, so one check at the end covers every write.
+struct octetWriter {
+    builder own bytes.Builder
+    failed bool
+
+    fn put(&self, value u64) void {
+        const written = self.builder.WriteByte(value & 255)
+        match written {
+            Ok: {}
+            Err(error): {
+                self.failed = true
+            }
+        }
+    }
+
+    fn putBig16(&self, value u64) void {
+        self.put(value >> 8)
+        self.put(value)
+    }
+
+    fn putBig32(&self, value u64) void {
+        self.putBig16(value >> 16)
+        self.putBig16(value)
+    }
+
+    fn putLittle16(&self, value u64) void {
+        self.put(value)
+        self.put(value >> 8)
+    }
+
+    fn putLittle32(&self, value u64) void {
+        self.putLittle16(value)
+        self.putLittle16(value >> 16)
+    }
+
+    fn putZeros(&self, count u64) void {
+        var index u64 = 0
+        while index < count {
+            self.put(0)
+            index += 1
+        }
+    }
+
+    fn putBytes(&self, data bytes.Bytes) void {
+        const written = self.builder.Write(data)
+        match written {
+            Ok: {}
+            Err(error): {
+                self.failed = true
+            }
+        }
+    }
+
+    fn set(&self, index u64, value u64) void {
+        const written = self.builder.SetByte(index, value & 255)
+        match written {
+            Ok: {}
+            Err(error): {
+                self.failed = true
+            }
+        }
+    }
+
+    fn finish(&self) Option<own bytes.Bytes> {
+        if self.failed return .None
+        const data = self.builder.Finish() else {
+            return .None
+        }
+        .Some(data)
+    }
+}
+
+fn newOctetWriter(limit u64) Option<octetWriter> {
+    const builder = bytes.NewBuilder(limit) else {
+        return .None
+    }
+    .Some(octetWriter { builder = builder failed = false })
+}
+
+// Writes an IPv4 address, held as a number, in dotted form.
+fn dotted(address u64) String {
+    format.U64((address >> 24) & 255) + "." + format.U64((address >> 16) & 255) + "." +
+        format.U64((address >> 8) & 255) + "." + format.U64(address & 255)
+}
+
+fn hexValue(value u64) u64 {
+    if value >= 48 && value <= 57 return value - 48
+    if value >= 97 && value <= 102 return value - 87
+    if value >= 65 && value <= 70 return value - 55
+    16
+}
+
+// Reads the hardware address the kernel prints as `aa:bb:cc:dd:ee:ff`.
+fn hardwareAddress(printed String) Option<own bytes.Bytes> {
+    const value = bootkit.Trim(printed)
+    const opened = newOctetWriter(16)
+    var writer = match opened {
+        None: {
+            return .None
+        }
+        Some(found): found
+    }
+    var index u64 = 0
+    const size = text.ByteLen(value)
+    while index + 1 < size {
+        const high = hexValue(bootkit.ByteAt(value, index))
+        const low = hexValue(bootkit.ByteAt(value, index + 1))
+        if high > 15 || low > 15 return .None
+        writer.put(high * 16 + low)
+        index += 3
+    }
+    writer.finish()
+}

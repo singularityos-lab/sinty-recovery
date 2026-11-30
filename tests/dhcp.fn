@@ -1,0 +1,138 @@
+package sinty.recovery
+
+import bootkit
+import std.bytes
+import std.format
+import std.fs
+import std.text
+
+fn hexBytes(data bytes.Bytes) String {
+    var out = ""
+    var index u64 = 0
+    const digits = "0123456789abcdef"
+    while index < sizeOfBytes(data) {
+        const value = octet(data, index)
+        out += bootkit.Slice(digits, value >> 4, (value >> 4) + 1) +
+            bootkit.Slice(digits, value & 15, (value & 15) + 1)
+        index += 1
+    }
+    out
+}
+
+fn bytesOfHex(value String) own bytes.Bytes {
+    const opened = newOctetWriter(text.ByteLen(value) / 2 + 1)
+    var writer = match opened {
+        None: panic("no memory")
+        Some(found): found
+    }
+    var index u64 = 0
+    while index + 1 < text.ByteLen(value) {
+        writer.put(hexValue(bootkit.ByteAt(value, index)) * 16 +
+            hexValue(bootkit.ByteAt(value, index + 1)))
+        index += 2
+    }
+    const done = writer.finish()
+    match done {
+        None: panic("no memory")
+        Some(data): data
+    }
+}
+
+fn wire(packet Option<own bytes.Bytes>) String {
+    match packet {
+        None: "none"
+        Some(data): {
+            const wrapped = udpPacket(data, 68, 67)
+            match wrapped {
+                None: "none"
+                Some(sent): hexBytes(sent)
+            }
+        }
+    }
+}
+
+fn dnsList(lease Lease) String {
+    var out = ""
+    var index u64 = 0
+    while index + 4 <= sizeOfBytes(lease.DNS) {
+        out += dotted(big32(lease.DNS, index)) + ","
+        index += 4
+    }
+    out
+}
+
+// Judges a packet from a server the way the reference tool printed it.
+fn replyVerdict(packet bytes.Bytes) String {
+    const payload = udpPayload(packet, 68)
+    match payload {
+        None: "not udp 68"
+        Some(body): {
+            const message = decodeMessage(body) else reason {
+                return reason
+            }
+            const kind = "kind=" + format.U64(message.kind)
+            const lease = leaseFrom(message) else reason {
+                return kind + " " + reason
+            }
+            kind + " ip=" + dotted(lease.Address) + "/" + format.U64(lease.Prefix) +
+                " router=" + dotted(lease.Router) + " dns=" + dnsList(lease) + " server=" +
+                dotted(lease.Server) + " seconds=" + format.U64(lease.Seconds)
+        }
+    }
+}
+
+// Rebuilds the table the reference tool wrote: the three requests a client
+// sends, and its reading of every reply.
+fn dhcpTable() String {
+    const reference = fs.ReadTextSync("tests/testdata/net/dhcp.txt", 1048576) else {
+        panic("no reference table")
+    }
+    const hardware = bytesOfHex("525400123456")
+    const xid u64 = 3735928559
+    var out = "discover " + wire(encodeRequest(xid, hardware, 0, bytesOfHex(""))) + "\n"
+    const server = bytesOfHex("0a000202")
+    out += "request " + wire(encodeRequest(xid, hardware, 167772687, server)) + "\n"
+    out += "noserver " + wire(encodeRequest(xid, hardware, 3232235853, bytesOfHex(""))) + "\n"
+    var rest = cut(reference, "\n")
+    while rest.before != "" || rest.found {
+        const kind = cut(rest.before, " ")
+        if kind.before == "reply" {
+            const name = cut(kind.after, " ")
+            const packet = cut(name.after, " ")
+            out += "reply " + name.before + " " + packet.before + " " +
+                replyVerdict(bytesOfHex(packet.before)) + "\n"
+        }
+        rest = cut(rest.after, "\n")
+    }
+    out
+}
+
+test "DHCP requests and the reading of replies match the reference byte for byte" {
+    const reference = fs.ReadTextSync("tests/testdata/net/dhcp.txt", 1048576) else {
+        panic("no reference table")
+    }
+    expect(dhcpTable() == reference)
+}
+
+test "an address prints in dotted form" {
+    expect(dotted(167772687) == "10.0.2.15")
+    expect(dotted(0) == "0.0.0.0")
+}
+
+fn hexOrNone(data Option<own bytes.Bytes>) String {
+    match data {
+        None: "none"
+        Some(found): hexBytes(found)
+    }
+}
+
+test "address and route requests match the reference byte for byte" {
+    const reference = fs.ReadTextSync("tests/testdata/net/netlink.txt", 65536) else {
+        panic("no reference table")
+    }
+    const table = "address " + hexOrNone(addressBody(3, 167772687, 24)) + "\n" +
+        "address20 " + hexOrNone(addressBody(258, 3232239881, 20)) + "\n" +
+        "address0 " + hexOrNone(addressBody(1, 3232239881, 0)) + "\n" +
+        "route " + hexOrNone(routeBody(3, 167772674)) + "\n"
+    expect(table == reference)
+}

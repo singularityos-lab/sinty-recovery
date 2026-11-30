@@ -1,0 +1,113 @@
+package sinty.recovery
+
+import bootkit
+import std.bytes
+import std.fs
+import std.text
+
+// A release manifest whose chain of signatures has been checked, with the
+// signed files it came from.
+struct VerifiedManifest {
+    Manifest bootkit.Manifest
+    Data own bytes.Bytes
+    Signature own bytes.Bytes
+    Certificate own bytes.Bytes
+    CertificateSignature own bytes.Bytes
+}
+
+// The largest signed file a release feed may serve.
+fn signedLimit() u64 {
+    16777216
+}
+
+task fetchFile($url String, $path String) Result<own bytes.Bytes, String> {
+    const address = text.Copy(url)
+    const target = text.Copy(path)
+    const fetching = spawn FetchTo($address, $target)
+    const outcome = $fetching.wait()
+    const size = outcome else reason {
+        return .Err(reason)
+    }
+    discard size
+    const data = fs.ReadBytesSync(path, signedLimit()) else {
+        return .Err("read " + path + ": input/output error")
+    }
+    .Ok(data)
+}
+
+// Returns the address of the signing certificate served beside a manifest.
+fn certificateAddress(manifestURL String) String {
+    const size = text.ByteLen(manifestURL)
+    var end = size
+    while end > 0 && bootkit.ByteAt(manifestURL, end - 1) != 47 {
+        end -= 1
+    }
+    bootkit.Slice(manifestURL, 0, end) + "signing-cert.json"
+}
+
+// Downloads a manifest with its signature, signing certificate and, when an
+// address is given, the revocation list, and checks the whole chain from
+// the root key before reading anything the manifest says.
+task FetchVerifiedManifest(
+    $manifestURL String,
+    $revocationURL String,
+    $rootKey own bytes.Bytes,
+    $work String,
+    now u64
+) Result<VerifiedManifest, String> {
+    const fetchingData = spawn fetchFile(manifestURL + "", work + "/manifest.json")
+    const gotData = $fetchingData.wait()
+    const data = gotData else reason {
+        return .Err(reason)
+    }
+    const fetchingSig = spawn fetchFile(manifestURL + ".sig", work + "/manifest.json.sig")
+    const gotSig = $fetchingSig.wait()
+    const signature = gotSig else reason {
+        return .Err(reason)
+    }
+    const certURL = certificateAddress(manifestURL)
+    const fetchingCert = spawn fetchFile(certURL + "", work + "/signing-cert.json")
+    const gotCert = $fetchingCert.wait()
+    const certificate = gotCert else reason {
+        return .Err("stage: fetch signing cert: " + reason)
+    }
+    const fetchingCertSig = spawn fetchFile(certURL + ".sig", work + "/signing-cert.json.sig")
+    const gotCertSig = $fetchingCertSig.wait()
+    const certSignature = gotCertSig else reason {
+        return .Err(reason)
+    }
+    const signing = bootkit.VerifyCert(certificate, certSignature, rootKey, now) else reason {
+        return .Err("stage: " + reason)
+    }
+    if revocationURL != "" {
+        const fetchingList = spawn fetchFile(revocationURL + "", work + "/revocation.json")
+        const gotList = $fetchingList.wait()
+        const list = gotList else reason {
+            return .Err("stage: fetch revocation: " + reason)
+        }
+        const fetchingListSig = spawn fetchFile(
+            revocationURL + ".sig",
+            work + "/revocation.json.sig"
+        )
+        const gotListSig = $fetchingListSig.wait()
+        const listSignature = gotListSig else reason {
+            return .Err(reason)
+        }
+        bootkit.CheckRevocation(list, listSignature, rootKey, signing.Version) else reason {
+            return .Err("stage: " + reason)
+        }
+    }
+    if !bootkit.VerifySigned(signing.Key, data, signature) {
+        return .Err("stage: manifest signature invalid -- refusing update")
+    }
+    const manifest = bootkit.ParseManifest(data) else reason {
+        return .Err(reason)
+    }
+    .Ok(VerifiedManifest {
+        Manifest = manifest
+        Data = data
+        Signature = signature
+        Certificate = certificate
+        CertificateSignature = certSignature
+    })
+}

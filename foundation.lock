@@ -1,0 +1,13 @@
+format foundation.lock/v1
+root sinty.recovery 1.0.0
+target linux
+package bootkit 0.1.0 sha256:ca16a75c4d3a30706c2c012bf2f1deec643dc61e608d0fe8e71ba2b7ec59e5f8 path deps/sinty-initramfs/boot
+package download 0.1.1 sha256:2a7e31422dd0624397eae27b3eb96826f61266a691254008a1690c5008d72964 registry foundation
+package ed25519 0.1.0 sha256:1f29c752e3a5fdadafdb484b31cf328d93cda8646c91ea13bdde047998cf1f73 registry foundation
+package linux 0.1.3 sha256:791679eb8067e6bc8288109dae97122ebfda60e4cb1138fcc47cd29436d87985 registry foundation
+edge bootkit ed25519
+edge bootkit linux
+edge download linux
+edge sinty.recovery bootkit
+edge sinty.recovery download
+edge sinty.recovery linux

@@ -1,0 +1,242 @@
+package sinty.recovery
+
+import bootkit
+import std.format
+import std.json
+import std.net
+import std.parse
+import std.text
+
+// The largest request body the API reads.
+fn maxRequestBytes() u64 {
+    4096
+}
+
+// One request of a client of the API.
+struct Request {
+    Method String
+    Path String
+    Query String
+    Body String
+    // Tells that the body was longer than the API reads.
+    TooLarge bool
+    // Holds the user at the other end of the socket, or -1 when unknown.
+    PeerUser i64
+}
+
+// The answer to one request.
+struct Response {
+    Status i32
+    ContentType String
+    Body String
+}
+
+// Builds a JSON answer; the body gets the line end clients expect.
+fn jsonResponse(status i32, body String) Response {
+    Response { Status = status ContentType = "application/json" Body = body + "\n" }
+}
+
+fn notFound() Response {
+    Response {
+        Status = 404
+        ContentType = "text/plain; charset=utf-8"
+        Body = "404 page not found\n"
+    }
+}
+
+fn methodNotAllowed() Response {
+    Response {
+        Status = 405
+        ContentType = "text/plain; charset=utf-8"
+        Body = "Method Not Allowed\n"
+    }
+}
+
+fn statusText(status i32) String {
+    if status == 200 return "OK"
+    if status == 400 return "Bad Request"
+    if status == 404 return "Not Found"
+    if status == 405 return "Method Not Allowed"
+    "Internal Server Error"
+}
+
+// A text cut at the first occurrence of a separator.
+struct cutText {
+    before String
+    after String
+    found bool
+}
+
+fn cut(value String, separator String) cutText {
+    const position = text.Find(value, separator)
+    match position {
+        None: cutText { before = text.Copy(value) after = "" found = false }
+        Some(index): cutText {
+            before = bootkit.Slice(value, 0, index)
+            after = bootkit.Slice(value, index + text.ByteLen(separator), text.ByteLen(value))
+            found = true
+        }
+    }
+}
+
+// Splits `GET /path?query HTTP/1.0` into its method, path and query.
+fn parseRequestLine(line String) Option<Request> {
+    const method = cut(line, " ")
+    if !method.found return .None
+    const target = cut(method.after, " ")
+    if !target.found return .None
+    const address = cut(target.before, "?")
+    .Some(Request {
+        Method = text.Copy(method.before)
+        Path = text.Copy(address.before)
+        Query = text.Copy(address.after)
+        Body = ""
+        TooLarge = false
+        PeerUser = -1
+    })
+}
+
+// Returns the value of a header line when it carries the named header.
+fn headerValue(line String, name String) Option<String> {
+    const header = cut(line, ":")
+    if !header.found || !bootkit.EqualFold(header.before, name) return .None
+    .Some(bootkit.Trim(header.after))
+}
+
+// Returns the value of a parameter of a query such as `uid=1000&x=1`.
+fn queryValue(query String, name String) String {
+    const prefix = name + "="
+    const size = text.ByteLen(query)
+    var start u64 = 0
+    var index u64 = 0
+    while index <= size {
+        if index == size || bootkit.ByteAt(query, index) == 38 {
+            const pair = bootkit.Slice(query, start, index)
+            if text.StartsWith(pair, prefix) {
+                return bootkit.Slice(pair, text.ByteLen(prefix), text.ByteLen(pair))
+            }
+            start = index + 1
+        }
+        index += 1
+    }
+    ""
+}
+
+// What reading a request leaves: the stream to read on, and the request
+// when the client sent one that can be understood.
+struct requestRead {
+    reader own net.TcpReader
+    request Option<Request>
+}
+
+task readRequest($stream own net.TcpReader) requestRead {
+    const reading = spawn net.ReadLineLimited($stream, 8192)
+    const outcome = $reading.wait()
+    const net.ReadLineOutcome { Reader Value } = outcome
+    var reader = Reader
+    const first = Value else {
+        return requestRead { reader = reader request = .None }
+    }
+    const line = match first {
+        None: {
+            return requestRead { reader = reader request = .None }
+        }
+        Some(found): found
+    }
+    const parsed = parseRequestLine(bootkit.Trim(line))
+    var request = match parsed {
+        None: {
+            return requestRead { reader = reader request = .None }
+        }
+        Some(found): found
+    }
+    var length u64 = 0
+    var headers = true
+    while headers {
+        const next = spawn net.ReadLineLimited($reader, 8192)
+        const got = $next.wait()
+        const net.ReadLineOutcome { Reader as after Value as header } = got
+        reader = after
+        const read = header else {
+            return requestRead { reader = reader request = .None }
+        }
+        const content = match read {
+            None: {
+                return requestRead { reader = reader request = .None }
+            }
+            Some(found): found
+        }
+        const trimmed = bootkit.Trim(content)
+        if trimmed == "" {
+            headers = false
+        }
+        const declared = headerValue(trimmed, "Content-Length")
+        match declared {
+            None: {}
+            Some(value): {
+                const number = parse.U64(value) else {
+                    return requestRead { reader = reader request = .None }
+                }
+                length = number
+            }
+        }
+    }
+    if length > maxRequestBytes() {
+        request.TooLarge = true
+        return requestRead { reader = reader request = .Some(request) }
+    }
+    if length > 0 {
+        const bodying = spawn net.ReadExact($reader, length)
+        const bodied = $bodying.wait()
+        const net.ReadOutcome { Reader as after Value as body } = bodied
+        reader = after
+        const content = body else {
+            return requestRead { reader = reader request = .None }
+        }
+        request.Body = content
+    }
+    requestRead { reader = reader request = .Some(request) }
+}
+
+// Renders an answer as an HTTP/1.0 message that closes the connection.
+fn renderResponse(response Response) String {
+    "HTTP/1.0 " + format.I32(response.Status) + " " + statusText(response.Status) + "\r\n" +
+        "Content-Type: " + response.ContentType + "\r\n" +
+        "Content-Length: " + format.U64(text.ByteLen(response.Body)) + "\r\n" +
+        "Connection: close\r\n\r\n" + response.Body
+}
+
+// The JSON object a request carries, or why it cannot be read.
+fn requestObject(request Request) Result<own json.Object, String> {
+    if request.TooLarge return .Err("http: request body too large")
+    if bootkit.Trim(request.Body) == "" return .Err("EOF")
+    const parsed = json.Parse(request.Body) else {
+        return .Err("invalid character in request body")
+    }
+    match parsed {
+        Object(found): .Ok(found)
+        _: .Err("json: cannot unmarshal into a request")
+    }
+}
+
+fn textField(&object json.Object, name String) String {
+    const value = object.Take(name)
+    match value {
+        None: ""
+        Some(found): match found {
+            Text(content): content
+            _: ""
+        }
+    }
+}
+
+fn boolField(&object json.Object, name String) bool {
+    const value = object.Take(name)
+    match value {
+        None: false
+        Some(found): match found {
+            Bool(set): set
+            _: false
+        }
+    }
+}

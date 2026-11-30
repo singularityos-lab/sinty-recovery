@@ -1,0 +1,539 @@
+package sinty.recovery
+
+import bootkit
+import linux
+import std.bytes
+import std.format
+import std.io
+import std.parse
+import std.text
+
+fn show(message String) void {
+    // A console that cannot be written leaves nothing to report it on.
+    discard io.WriteStdoutText(message)
+}
+
+// Shows a label and reads one line, trimmed. Nothing means the input ended.
+task prompt($label String) Option<String> {
+    show(label)
+    const reading = spawn io.ReadStdinLine()
+    const read = $reading.wait()
+    const line = read else {
+        return .None
+    }
+    match line {
+        None: .None
+        Some(content): .Some(bootkit.Trim(content))
+    }
+}
+
+// Turns the echo of the terminal on or off, for typing a PIN. A standard
+// input that is not a terminal is left alone.
+fn setEcho(on bool) void {
+    const opened = linux.Open("/dev/stdin", .Read)
+    const terminal = match opened {
+        Ok(found): found
+        Err(error): {
+            return
+        }
+    }
+    const current = terminal.Control(21505, bytes.FromText(""), 60)
+    const state = match current {
+        Ok(found): found
+        Err(error): {
+            return
+        }
+    }
+    const opening = newOctetWriter(60)
+    var writer = match opening {
+        None: {
+            return
+        }
+        Some(found): found
+    }
+    var index u64 = 0
+    while index < 60 {
+        var value = octet(state, index)
+        if index == 12 {
+            value = value & 247
+            if on {
+                value = value | 8
+            }
+        }
+        writer.put(value)
+        index += 1
+    }
+    const changed = writer.finish()
+    match changed {
+        None: {}
+        Some(settings): {
+            // An unchanged echo is not worth stopping for.
+            discard terminal.Control(21506, settings, 60)
+        }
+    }
+}
+
+fn padLeft(value String, width u64) String {
+    var out = text.Copy(value)
+    while text.ByteLen(out) < width {
+        out = " " + out
+    }
+    out
+}
+
+fn padRight(value String, width u64) String {
+    var out = text.Copy(value)
+    while text.ByteLen(out) < width {
+        out += " "
+    }
+    out
+}
+
+fn lower(value String) String {
+    if value == "S" return "s"
+    text.Copy(value)
+}
+
+// Restarts the computer once what was written has reached the disk.
+fn Reboot() Result<void, String> {
+    linux.Sync()
+    linux.Restart() else error {
+        match error {
+            Permission: {
+                return .Err("operation not permitted")
+            }
+            _: {
+                return .Err(kernelError(error))
+            }
+        }
+    }
+    .Ok
+}
+
+task consoleWifi($config Config) bool {
+    show("Scansione reti...\n")
+    const results = wifiScanResults(config.Iface)
+    const table = match results {
+        Ok(found): found
+        Err(reason): {
+            show("Scan fallito: " + reason + "\n")
+            return true
+        }
+    }
+    const lines = networkLines(table)
+    if lines.Len() == 0 {
+        show("Nessuna rete trovata.\n")
+        return true
+    }
+    var index = 0
+    while index < lines.Len() {
+        const network = networkOf(lines.At(index))
+        match network {
+            None: {}
+            Some(found): {
+                var lock = " "
+                if found.Secure {
+                    lock = "*"
+                }
+                show(
+                    "  " + padLeft(format.I32(index + 1), 2) + ") [" + lock + "] " +
+                    padRight(found.SSID, 32) + " " + format.I64(found.Signal) + " dBm\n"
+                )
+            }
+        }
+        index += 1
+    }
+    const asking = spawn prompt("Rete (numero)> ")
+    const answered = $asking.wait()
+    const selection = match answered {
+        None: {
+            return false
+        }
+        Some(found): found
+    }
+    const number = parse.I64(selection)
+    const choice = match number {
+        Ok(found): found
+        Err(error): 0
+    }
+    if choice < 1 || choice > i64.From(lines.Len()) {
+        show("Selezione non valida.\n")
+        return true
+    }
+    const position = i32.From(choice - 1) else {
+        return true
+    }
+    const chosen = networkOf(lines.At(position))
+    const network = match chosen {
+        None: {
+            return true
+        }
+        Some(found): found
+    }
+    var key = ""
+    if network.Secure {
+        const typing = spawn prompt("Password> ")
+        const typed = $typing.wait()
+        match typed {
+            None: {}
+            Some(found): {
+                key = found
+            }
+        }
+    }
+    show("Connessione a " + quotedGo(network.SSID) + "...\n")
+    const connected = wifiConnect(config.Iface, network.SSID, key)
+    match connected {
+        Err(reason): show("Connessione fallita: " + reason + "\n")
+        Ok: show("Connesso.\n")
+    }
+    true
+}
+
+task consoleReinstall($config Config) bool {
+    const asking = spawn prompt(
+        "Scaricare e reinstallare una Sinty fresca? Serve la rete. [s/N]> "
+    )
+    const answered = $asking.wait()
+    const answer = match answered {
+        None: {
+            return false
+        }
+        Some(found): found
+    }
+    if lower(answer) != "s" return true
+    show("Scarico e verifico l'immagine firmata...\n")
+    const running = spawn reinstall(config.Clone())
+    const outcome = $running.wait()
+    match outcome {
+        Err(reason): show("Reinstall fallita: " + reason + "\n")
+        Ok(message): show(message + "\nRiavvia per bootare l'immagine nuova.\n")
+    }
+    true
+}
+
+task consoleRepairLoader($config Config) bool {
+    const asking = spawn prompt("Reinstallare il loader di avvio firmato? [s/N]> ")
+    const answered = $asking.wait()
+    const answer = match answered {
+        None: {
+            return false
+        }
+        Some(found): found
+    }
+    if lower(answer) != "s" return true
+    const repaired = repairLoader(config)
+    match repaired {
+        Err(reason): show("Ripara loader: " + reason + "\n")
+        Ok(message): show(message + "\n")
+    }
+    true
+}
+
+fn consoleStatus(config Config) void {
+    const loaded = bootkit.LoadDeployment(config.Record)
+    match loaded {
+        None: show("Stato: deployment: no valid WAL\n")
+        Some(record): {
+            show(
+                "current=" + record.RootFS.Current + " pending=" + record.RootFS.Pending +
+                " rollback=" + record.RootFS.Rollback + " last_known_good=" +
+                record.RootFS.LastKnownGood + "\n"
+            )
+            show(
+                "boot_attempts=" + format.I64(record.RootFS.BootAttempts) + " recovery=" +
+                record.Recovery.Version + " kernelcache=" +
+                format.I64(record.Kernelcache.CurrentVersion) + " security=" +
+                format.I64(record.Security.Level) + "\n"
+            )
+        }
+    }
+}
+
+fn cancelUnlock(config Config) void {
+    const cancelled = armUnlock(config, config.KeyTool, false, 0)
+    if !cancelled.Ok {
+        show("Unlock cancellation failed: " + cancelled.Message + "\n")
+        return
+    }
+    show("Unlock cancelled. " + cancelled.Message + "\n")
+}
+
+task consoleUnlock($config Config) bool {
+    const state = lockState(config, config.KeyTool)
+    if !state.Locked {
+        show("The bootloader is already unlocked.\n")
+        return true
+    }
+    if !state.UnlockArmed {
+        show("Unlocking must first be allowed by the owner from the running system.\n")
+        return true
+    }
+    show("WARNING: this permanently erases every account, file, and setting.\n")
+    setEcho(false)
+    const typing = spawn prompt("Owner PIN> ")
+    const typed = $typing.wait()
+    setEcho(true)
+    show("\n")
+    const pin = match typed {
+        None: {
+            cancelUnlock(config)
+            return true
+        }
+        Some(found): found
+    }
+    const confirming = spawn prompt("Type UNLOCK exactly to continue> ")
+    const confirmed = $confirming.wait()
+    const confirm = match confirmed {
+        None: ""
+        Some(found): found
+    }
+    if confirm != "UNLOCK" {
+        cancelUnlock(config)
+        return true
+    }
+    const verdict = unlockBootloader(config, config.KeyTool, confirm, pin)
+    if !verdict.Ok {
+        show("Unlock failed: " + verdict.Message + "\n")
+        return true
+    }
+    show(verdict.Message + "\nReboot to continue.\n")
+    true
+}
+
+fn mainMenu() String {
+    "\n=== Sinty Recovery ===\n" + "  1) Connetti al wifi\n" +
+        "  2) Reinstalla Sinty (scarica)\n" + "  3) Ripara (torna all'ultima buona)\n" +
+        "  4) Stato\n" + "  5) Unlock bootloader (erases all data)\n" + "  6) Riavvia\n" +
+        "  7) Ripara il loader di avvio\n" + "  q) Esci\n"
+}
+
+fn consoleRepair(config Config) void {
+    const repaired = repair(config)
+    match repaired {
+        Err(reason): show("Ripara: " + reason + "\n")
+        Ok(message): show(message + "\n")
+    }
+}
+
+fn consoleDataCheck(config Config) void {
+    show("Controllo in corso...\n")
+    const checked = dataCheck(config)
+    const check = match checked {
+        Ok(found): found
+        Err(reason): {
+            show("Controllo non riuscito: " + reason + "\n")
+            return
+        }
+    }
+    match check.Verdict {
+        Clean: show("Nessun danno trovato.\n")
+        Accounting: show(
+            "Danni solo nei conteggi del filesystem: la riparazione non tocca i file.\n"
+        )
+        Unrepairable: show(
+            "La partizione dati non ha piu' strutture valide e non si puo' riparare. " +
+            "Salva il rapporto e reinstalla.\n"
+        )
+        NeedsUser: show(
+            "La riparazione potrebbe rimuovere file. Serve il PIN del proprietario.\n"
+        )
+    }
+    var index = 0
+    while index < check.Failed.Len() {
+        show("  - " + check.Failed.At(index) + "\n")
+        index += 1
+    }
+}
+
+task consoleDataRepair($config Config) bool {
+    const checked = dataCheck(config)
+    const check = match checked {
+        Ok(found): found
+        Err(reason): {
+            show("Controllo non riuscito: " + reason + "\n")
+            return true
+        }
+    }
+    var risky = false
+    match check.Verdict {
+        Unrepairable: {
+            show("La partizione dati non si puo' riparare. Nulla e' stato modificato.\n")
+            return true
+        }
+        NeedsUser: {
+            risky = true
+        }
+        _: {}
+    }
+    var pin = ""
+    var confirm = ""
+    if risky {
+        if verifierUsers(config).Len() == 0 {
+            show(
+                "Questo dispositivo non puo' verificare il PIN senza la partizione dati. " +
+                "Salva il rapporto e reinstalla.\n"
+            )
+            return true
+        }
+        show("ATTENZIONE: questa riparazione puo' rimuovere file danneggiati.\n")
+        setEcho(false)
+        const typing = spawn prompt("PIN del proprietario> ")
+        const typed = $typing.wait()
+        setEcho(true)
+        show("\n")
+        match typed {
+            None: {}
+            Some(found): {
+                pin = found
+            }
+        }
+        const confirming = spawn prompt("Scrivi REPAIR per continuare> ")
+        const confirmed = $confirming.wait()
+        match confirmed {
+            None: {}
+            Some(found): {
+                confirm = found
+            }
+        }
+    }
+    show("Riparazione in corso...\n")
+    const outcome = dataRepair(config, pin, confirm)
+    show(outcome.Message + "\n")
+    true
+}
+
+fn brokenMenu() String {
+    "\n=== Sinty Recovery: partizione dati danneggiata ===\n" +
+        "  1) Controlla la partizione (non scrive nulla)\n" + "  2) Ripara la partizione\n" +
+        "  3) Salva il rapporto sulla partizione di sistema\n" + "  4) Avvia Sinty OS\n" +
+        "  5) Connetti al wifi\n" + "  6) Riavvia\n"
+}
+
+fn consoleReport(config Config) void {
+    const checked = dataCheck(config)
+    const check = match checked {
+        Ok(found): found
+        Err(reason): {
+            show("Rapporto non salvato: " + reason + "\n")
+            return
+        }
+    }
+    const saved = saveReport(config, check)
+    match saved {
+        Err(reason): show("Rapporto non salvato: " + reason + "\n")
+        Ok(path): show("Rapporto salvato in " + path + "\n")
+    }
+}
+
+// Runs the console for a computer whose data partition does not mount.
+task runBrokenConsole($config Config) Result<void, String> {
+    show(
+        "\nLa partizione dati " + config.BrokenData + " non si monta. Il sistema installato " +
+        "e i suoi aggiornamenti stanno su questa partizione.\n"
+    )
+    while true {
+        show(brokenMenu())
+        const asking = spawn prompt("> ")
+        const answered = $asking.wait()
+        const choice = match answered {
+            None: {
+                return .Ok
+            }
+            Some(found): found
+        }
+        if choice == "1" {
+            consoleDataCheck(config)
+            continue
+        }
+        if choice == "2" {
+            const repairing = spawn consoleDataRepair(config.Clone())
+            const repaired = $repairing.wait()
+            discard repaired
+            continue
+        }
+        if choice == "3" {
+            consoleReport(config)
+            continue
+        }
+        if choice == "4" {
+            show(startSystem(config).Message + "\n")
+            continue
+        }
+        if choice == "5" {
+            const connecting = spawn consoleWifi(config.Clone())
+            const connected = $connecting.wait()
+            discard connected
+            continue
+        }
+        if choice == "6" {
+            show("Riavvio...\n")
+            return Reboot()
+        }
+        show("Scelta non valida.\n")
+    }
+    .Ok
+}
+
+// Runs the interactive console until the owner leaves it or restarts.
+task RunTTY($config Config) Result<void, String> {
+    if config.BrokenData != "" {
+        const running = spawn runBrokenConsole(config.Clone())
+        const outcome = $running.wait()
+        return outcome
+    }
+    const why = takeReason(config)
+    if why.Cause != "" {
+        show("\nSinty OS could not start: " + why.Cause + ".\n")
+    }
+    while true {
+        show(mainMenu())
+        const asking = spawn prompt("> ")
+        const answered = $asking.wait()
+        const choice = match answered {
+            None: {
+                return .Ok
+            }
+            Some(found): found
+        }
+        if choice == "1" {
+            const connecting = spawn consoleWifi(config.Clone())
+            const connected = $connecting.wait()
+            discard connected
+            continue
+        }
+        if choice == "2" {
+            const installing = spawn consoleReinstall(config.Clone())
+            const installed = $installing.wait()
+            discard installed
+            continue
+        }
+        if choice == "3" {
+            consoleRepair(config)
+            continue
+        }
+        if choice == "4" {
+            consoleStatus(config)
+            continue
+        }
+        if choice == "5" {
+            const unlocking = spawn consoleUnlock(config.Clone())
+            const unlocked = $unlocking.wait()
+            discard unlocked
+            continue
+        }
+        if choice == "6" {
+            show("Riavvio...\n")
+            return Reboot()
+        }
+        if choice == "7" {
+            const repairing = spawn consoleRepairLoader(config.Clone())
+            const repaired = $repairing.wait()
+            discard repaired
+            continue
+        }
+        if choice == "q" || choice == "Q" return .Ok
+        show("Scelta non valida.\n")
+    }
+    .Ok
+}

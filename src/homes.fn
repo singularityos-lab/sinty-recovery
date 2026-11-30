@@ -1,0 +1,310 @@
+package sinty.recovery
+
+import bootkit
+import linux
+import std.bytes
+import std.format
+import std.fs
+import std.parse
+import std.text
+import std.time
+
+// One account of the computer and where its files are.
+struct Home {
+    User i64
+    Name String
+    Path String
+    // Tells that the files were opened with the PIN or recovery code.
+    Open bool
+}
+
+fn noHome() String {
+    "no such account on this computer"
+}
+
+// Maps the home a system path names into the mounted data partition.
+fn dataPath(config Config, path String) String {
+    var rest = text.Copy(path)
+    if text.StartsWith(rest, "/var/") {
+        rest = bootkit.Slice(rest, 5, text.ByteLen(rest))
+    }
+    while text.StartsWith(rest, "/") {
+        rest = bootkit.Slice(rest, 1, text.ByteLen(rest))
+    }
+    cleanPath(config.DataDir + "/" + rest)
+}
+
+fn hasParent(path String) bool {
+    const found = text.Find(path, "..")
+    match found {
+        None: false
+        Some(index): true
+    }
+}
+
+// Reads one line of the account file as a home, or nothing when the line
+// is not a regular account.
+fn homeOf(config Config, line String, opened bootkit.Names) Option<Home> {
+    const name = cut(line, ":")
+    const password = cut(name.after, ":")
+    const user = cut(password.after, ":")
+    const group = cut(user.after, ":")
+    const comment = cut(group.after, ":")
+    const directory = cut(comment.after, ":")
+    if !directory.found return .None
+    const id = parse.I64(user.before) else {
+        return .None
+    }
+    if id < 1000 || id >= 60000 return .None
+    if !text.StartsWith(directory.before, "/") || hasParent(directory.before) return .None
+    .Some(Home {
+        User = id
+        Name = text.Copy(name.before)
+        Path = dataPath(config, directory.before)
+        Open = opened.Contains(format.I64(id))
+    })
+}
+
+fn accountsPath(config Config) String {
+    cleanPath(config.DataDir + "/etc-upper/passwd")
+}
+
+fn accounts(config Config) Result<String, String> {
+    const path = accountsPath(config)
+    const content = fs.ReadTextSync(path, 1048576) else {
+        return .Err("open " + path + ": no such file or directory")
+    }
+    .Ok(content)
+}
+
+fn homeJSON(home Home) String {
+    "{" + field("uid", format.I64(home.User)) + "," +
+        field("name", bootkit.QuoteJSON(home.Name)) + "," +
+        field("path", bootkit.QuoteJSON(home.Path)) + "," +
+        field("open", format.Bool(home.Open)) + "}"
+}
+
+// Lists the accounts as a JSON array.
+fn homesJSON(config Config, opened bootkit.Names) Result<String, String> {
+    const content = accounts(config) else reason {
+        return .Err(reason)
+    }
+    var out = "["
+    var first = true
+    var rest = cut(content, "\n")
+    while rest.before != "" || rest.found {
+        const home = homeOf(config, rest.before, opened)
+        match home {
+            None: {}
+            Some(found): {
+                if !first {
+                    out += ","
+                }
+                out += homeJSON(found)
+                first = false
+            }
+        }
+        rest = cut(rest.after, "\n")
+    }
+    .Ok(out + "]")
+}
+
+fn findHome(config Config, user i64, opened bootkit.Names) Result<Home, String> {
+    const content = accounts(config) else reason {
+        return .Err(reason)
+    }
+    var rest = cut(content, "\n")
+    while rest.before != "" || rest.found {
+        const home = homeOf(config, rest.before, opened)
+        match home {
+            None: {}
+            Some(found): {
+                if found.User == user return .Ok(found)
+            }
+        }
+        rest = cut(rest.after, "\n")
+    }
+    .Err(noHome())
+}
+
+fn wrongSecret() String {
+    "the PIN or recovery code is not correct"
+}
+
+fn validSecret(secret String) bool {
+    const size = text.ByteLen(secret)
+    if size == 0 || size > 256 return false
+    var index u64 = 0
+    while index < size {
+        const code = bootkit.ByteAt(secret, index)
+        if code == 13 || code == 10 return false
+        index += 1
+    }
+    true
+}
+
+// Asks the key tool for the key of an account's files, given its PIN or
+// its recovery code.
+fn homeKey(config Config, user i64, secret String, recovery bool) Result<own bytes.Bytes, String> {
+    var command = "unseal"
+    if recovery {
+        command = "unwrap-recovery"
+    }
+    const program = findProgram(config.KeyTool)
+    const arguments = [command, "--uid", format.I64(user)]
+    const ran = bootkit.Capture(program, arguments, secret + "\n")
+    const bootkit.Captured { ExitCode Stdout Stderr } = ran
+    discard Stderr
+    const size = Stdout.Len() else {
+        return .Err(wrongSecret())
+    }
+    if ExitCode != 0 || size != 32 return .Err(wrongSecret())
+    .Ok(Stdout)
+}
+
+fn kernelError(error linux.Error) String {
+    match error {
+        Other(code): {
+            if code == 25 return "inappropriate ioctl for device"
+            if code == 95 return "operation not supported"
+            if code == 126 return "required key not available"
+            if code == 100 return "network is down"
+            if code == 101 return "network is unreachable"
+            linux.Describe(error)
+        }
+        _: linux.Describe(error)
+    }
+}
+
+// Gives the kernel the key of an encrypted directory, so its files read.
+fn addHomeKey(directory String, key bytes.Bytes) Result<void, String> {
+    const opened = linux.Open(directory, .Read) else error {
+        return .Err("open " + directory + ": " + kernelError(error))
+    }
+    const builder = bytes.NewBuilder(112) else {
+        return .Err("out of memory")
+    }
+    var request = builder
+    var index u64 = 0
+    while index < 80 {
+        var value u64 = 0
+        if index == 0 {
+            value = 2
+        }
+        if index == 40 {
+            value = 32
+        }
+        // The builder was sized for the whole request.
+        discard request.WriteByte(value)
+        index += 1
+    }
+    // The builder was sized for the whole request.
+    discard request.Write(key)
+    const payload = request.Finish() else {
+        return .Err("out of memory")
+    }
+    const answered = opened.Control(3226494487, payload, 112)
+    match answered {
+        Ok(reply): .Ok
+        Err(error): .Err("add the key of " + directory + ": " + kernelError(error))
+    }
+}
+
+// Opens the files of an account with its PIN or recovery code.
+fn unlockHome(
+    config Config,
+    opened bootkit.Names,
+    user i64,
+    secret String,
+    recovery bool
+) Result<void, String> {
+    const home = findHome(config, user, opened) else reason {
+        return .Err(reason)
+    }
+    if !validSecret(secret) return .Err(wrongSecret())
+    const key = homeKey(config, user, secret, recovery) else reason {
+        return .Err(reason)
+    }
+    addHomeKey(home.Path, key)
+}
+
+fn openHome(config Config, opened bootkit.Names, user i64) Result<Home, String> {
+    const home = findHome(config, user, opened) else reason {
+        return .Err(reason)
+    }
+    if !home.Open return .Err("open the account with its PIN or recovery code first")
+    .Ok(home)
+}
+
+// Gives a tree the owner of a reference directory, links included and
+// never what they point at.
+fn ownTree(path String, user i64, group i64) Result<void, String> {
+    linux.ChangeLinkOwner(path, user, group) else error {
+        return .Err("lchown " + path + ": " + kernelError(error))
+    }
+    if !isDirectory(path) return .Ok
+    const names = bootkit.ChildNames(path)
+    var index = 0
+    while index < names.Len() {
+        ownTree(path + "/" + names.At(index), user, group) else reason {
+            return .Err(reason)
+        }
+        index += 1
+    }
+    .Ok
+}
+
+// Returns the moment as `YYYY-MM-DD-HHMMSS`, for a directory name.
+fn copyStamp(seconds u64) String {
+    const stamp = bootkit.Timestamp(seconds)
+    bootkit.Slice(stamp, 0, 10) + "-" + bootkit.Slice(stamp, 11, 13) +
+        bootkit.Slice(stamp, 14, 16) + bootkit.Slice(stamp, 17, 19)
+}
+
+// Copies the files of an opened account to the rescue drive and returns
+// where they went.
+fn copyHome(config Config, opened bootkit.Names, user i64) Result<String, String> {
+    const home = openHome(config, opened, user) else reason {
+        return .Err(reason)
+    }
+    if config.RescueDir == "" return .Err("there is nowhere to copy the files to")
+    const target = cleanPath(config.RescueDir + "/" + home.Name + "-" +
+        copyStamp(time.Now().Unix()))
+    fs.CreateDirectory(target) else {
+        return .Err("mkdir " + target + ": input/output error")
+    }
+    linux.ChangeMode(target, 448) else error {
+        return .Err("chmod " + target + ": " + kernelError(error))
+    }
+    const arguments = ["-a", "--", home.Path + "/.", text.Copy(target)]
+    const ran = bootkit.RunWithInput(findProgram("cp"), arguments, "")
+    if ran.ExitCode != 0 return .Err("copy: " + bootkit.Trim(ran.Output))
+    const owner = linux.Owner(config.RescueDir) else error {
+        return .Err("stat " + config.RescueDir + ": " + kernelError(error))
+    }
+    ownTree(target, i64.From(owner.User), i64.From(owner.Group)) else reason {
+        return .Err(reason)
+    }
+    .Ok(target)
+}
+
+// Reads the sealed log with the reader key an opened account holds.
+fn sealedLog(config Config, opened bootkit.Names, user i64) Result<String, String> {
+    const home = openHome(config, opened, user) else reason {
+        return .Err(reason)
+    }
+    const key = home.Path + "/.local/share/sealedlog/reader.key"
+    if !bootkit.PathExists(key) {
+        return .Err("this account does not hold the key of the sealed log")
+    }
+    const ring = cleanPath(config.DataDir + "/lib/sealedlog/ring")
+    const cold = cleanPath(config.DataDir + "/log/sealedlog")
+    const arguments = ["read", "--ring", ring, "--cold", cold, "--key", key]
+    const ran = bootkit.Capture(findProgram("sealedlogd"), arguments, "")
+    const bootkit.Captured { ExitCode Stdout Stderr } = ran
+    if ExitCode != 0 return .Err("sealed log: " + bootkit.Trim(Stderr))
+    const content = Stdout.Text() else {
+        return .Err("sealed log: unreadable output")
+    }
+    .Ok(content)
+}

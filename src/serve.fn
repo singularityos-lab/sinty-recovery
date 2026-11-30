@@ -1,0 +1,739 @@
+package sinty.recovery
+
+import bootkit
+import linux
+import std.format
+import std.fs
+import std.json
+import std.net
+import std.parse
+import std.text
+
+// What the screens of the recovery show about the work in progress.
+struct uiState {
+    // Holds 0 idle, 1 connecting, 2 working, 3 done or 4 failed.
+    state i32
+    // Holds a percentage, or -1 when the progress is not known.
+    progress i32
+    message String
+    online bool
+    reasonRead bool
+    reason Reason
+    // Lists the accounts whose files were opened, by user id.
+    opened bootkit.Names
+    // Tells that the data partition was checked since the start.
+    checked bool
+    // Holds the last check of the data partition, for the report.
+    lastCheck bootkit.Repair
+}
+
+fn noCheck() bootkit.Repair {
+    bootkit.Repair {
+        Device = ""
+        Verdict = .Clean
+        Failed = bootkit.NoNames()
+        Before = ""
+        Fix = ""
+        After = ""
+        Fixed = false
+    }
+}
+
+// What a job reports when it ends.
+struct jobUpdate {
+    state i32
+    progress i32
+    message String
+    check Option<bootkit.Repair>
+}
+
+// The answer to a request, and the job it asks to start.
+struct routed {
+    response Response
+    job Option<Job>
+}
+
+fn answer($response Response) routed {
+    routed { response = response job = .None }
+}
+
+fn field(name String, value String) String {
+    "\"" + name + "\":" + value
+}
+
+fn statusBody(config Config, &ui uiState) String {
+    var current = ""
+    var rollback = ""
+    const record = bootkit.LoadDeployment(config.Record)
+    match record {
+        None: {}
+        Some(found): {
+            current = text.Copy(found.RootFS.Current)
+            rollback = text.Copy(found.RootFS.Rollback)
+        }
+    }
+    if !ui.reasonRead {
+        ui.reason = takeReason(config)
+        ui.reasonRead = true
+    }
+    "{" + field("current", bootkit.QuoteJSON(current)) + "," +
+        field("message", bootkit.QuoteJSON(ui.message)) + "," +
+        field("online", format.Bool(ui.online)) + "," +
+        field("progress", format.I32(ui.progress)) + "," +
+        field("reason", bootkit.QuoteJSON(ui.reason.Cause)) + "," +
+        field("reason_code", bootkit.QuoteJSON(ui.reason.Code)) + "," +
+        field("rollback", bootkit.QuoteJSON(rollback)) + "," +
+        field("state", format.I32(ui.state)) + "}"
+}
+
+// Starts a job unless one is already running.
+fn start(&ui uiState, $job Job) routed {
+    if ui.state == 2 return answer(jsonResponse(200, "{\"started\":false}"))
+    ui.state = 2
+    ui.progress = -1
+    ui.message = jobVerb(job) + "..."
+    routed { response = jsonResponse(200, "{\"started\":true}") job = .Some(job) }
+}
+
+fn jobFor(path String) Option<Job> {
+    if path == "/reinstall" return .Some(.Reinstall)
+    if path == "/repair" return .Some(.Repair)
+    if path == "/rollback" return .Some(.Rollback)
+    if path == "/repair-loader" return .Some(.RepairLoader)
+    .None
+}
+
+fn verdictBody(verdict Verdict) String {
+    "{" + field("message", bootkit.QuoteJSON(verdict.Message)) + "," +
+        field("ok", format.Bool(verdict.Ok)) + "}"
+}
+
+fn lockStateBody(config Config) String {
+    const state = lockState(config, config.KeyTool)
+    "{" + field("locked", format.Bool(state.Locked)) + "," +
+        field("unlock_armed", format.Bool(state.UnlockArmed)) + "," +
+        field("unlock_count", format.I64(state.UnlockCount)) + "}"
+}
+
+fn failedRequest(reason String) Response {
+    jsonResponse(400, verdictBody(refused(reason)))
+}
+
+// Checks, for the running system, that the caller is the owner and knows
+// the PIN before consent to unlock is recorded. Returns the owner, or the
+// sentence that refuses the request.
+fn runtimeOwner(config Config, request Request, pin String) Result<i64, String> {
+    if !lockState(config, config.KeyTool).Locked {
+        return .Err("The bootloader is already unlocked.")
+    }
+    var owner = config.OwnerUser
+    if owner < 1000 {
+        owner = request.PeerUser
+    }
+    if owner < 1000 {
+        return .Err("The owner account could not be verified. Nothing was changed.")
+    }
+    if !validPIN(pin) return .Err("Enter your PIN to allow bootloader unlock.")
+    const checked = verifyPIN(config.KeyTool, owner, pin)
+    const valid = match checked {
+        Ok(value): value
+        Err(reason): {
+            return .Err("Your PIN could not be checked right now. Nothing was changed.")
+        }
+    }
+    if !valid return .Err("Incorrect PIN. Bootloader unlock was not allowed.")
+    .Ok(owner)
+}
+
+fn armUnlockResponse(config Config, request Request) Response {
+    const parsed = requestObject(request) else reason {
+        return failedRequest(reason)
+    }
+    var object = parsed
+    const armed = boolField(&object, "armed")
+    const pin = textField(&object, "pin")
+    if config.Runtime && armed {
+        const owner = runtimeOwner(config, request, pin) else reason {
+            return jsonResponse(200, verdictBody(refused(reason)))
+        }
+        return jsonResponse(200, verdictBody(armUnlock(config, config.KeyTool, true, owner)))
+    }
+    jsonResponse(200, verdictBody(armUnlock(config, config.KeyTool, armed, 0)))
+}
+
+fn unlockResponse(config Config, &ui uiState, request Request) Response {
+    const parsed = requestObject(request) else reason {
+        return failedRequest(reason)
+    }
+    var object = parsed
+    const confirm = textField(&object, "confirm")
+    const pin = textField(&object, "pin")
+    const verdict = unlockBootloader(config, config.KeyTool, confirm, pin)
+    if verdict.Ok {
+        ui.state = 3
+        ui.progress = 100
+        ui.message = text.Copy(verdict.Message)
+    }
+    jsonResponse(200, verdictBody(verdict))
+}
+
+// Answers a known path asked with the wrong method. The running system is
+// told nothing but the two requests it may make.
+fn wrongMethod(config Config) Response {
+    if config.Runtime return notFound()
+    methodNotAllowed()
+}
+
+// Routes the two requests the running system may make.
+fn routeLock(config Config, &ui uiState, request Request) Option<Response> {
+    if request.Path == "/lock-state" {
+        if request.Method != "GET" return .Some(wrongMethod(config))
+        return .Some(jsonResponse(200, lockStateBody(config)))
+    }
+    if request.Path == "/arm-unlock" {
+        if request.Method != "POST" return .Some(wrongMethod(config))
+        return .Some(armUnlockResponse(config, request))
+    }
+    if config.Runtime return .Some(notFound())
+    if request.Path == "/unlock-bootloader" {
+        if request.Method != "POST" return .Some(methodNotAllowed())
+        return .Some(unlockResponse(config, &ui, request))
+    }
+    .None
+}
+
+fn dataBody(config Config, ui uiState) String {
+    var verdict = ""
+    var fixed = false
+    if ui.checked {
+        verdict = bootkit.VerdictName(ui.lastCheck.Verdict)
+        fixed = ui.lastCheck.Fixed
+    }
+    "{" + field("broken", bootkit.QuoteJSON(config.BrokenData)) + "," +
+        field("fixed", format.Bool(fixed)) + "," +
+        field("pin", format.Bool(verifierUsers(config).Len() > 0)) + "," +
+        field("verdict", bootkit.QuoteJSON(verdict)) + "}"
+}
+
+// Saves the report of the last check, checking first when there is none.
+fn reportResponse(config Config, &ui uiState) Response {
+    if !ui.checked {
+        const checked = dataCheck(config)
+        match checked {
+            Ok(found): {
+                ui.lastCheck = found
+                ui.checked = true
+            }
+            Err(reason): {
+                return jsonResponse(200, verdictBody(refused(reason)))
+            }
+        }
+    }
+    const saved = saveReport(config, ui.lastCheck)
+    match saved {
+        Err(reason): jsonResponse(200, verdictBody(refused(reason)))
+        Ok(path): {
+            const name = cutLast(path, "/")
+            const sentence = "The report was saved to the EFI partition as " + name + "."
+            jsonResponse(200, verdictBody(done(sentence)))
+        }
+    }
+}
+
+// Returns what follows the last occurrence of a separator.
+fn cutLast(value String, separator String) String {
+    var rest = cut(value, separator)
+    while rest.found {
+        const next = cut(rest.after, separator)
+        if !next.found return text.Copy(rest.after)
+        rest = next
+    }
+    text.Copy(value)
+}
+
+fn startedError(reason String) Response {
+    jsonResponse(
+        400,
+        "{" + field("error", bootkit.QuoteJSON(reason)) + "," + field("started", "false") + "}"
+    )
+}
+
+// Routes the requests about the damaged data partition.
+fn routeData(config Config, &ui uiState, request Request) Option<routed> {
+    const get = request.Method == "GET"
+    const post = request.Method == "POST"
+    if request.Path == "/data" {
+        if !get return .Some(answer(methodNotAllowed()))
+        return .Some(answer(jsonResponse(200, dataBody(config, ui))))
+    }
+    if request.Path == "/data-check" {
+        if !post return .Some(answer(methodNotAllowed()))
+        return .Some(start(&ui, .DataCheck))
+    }
+    if request.Path == "/data-repair" {
+        if !post return .Some(answer(methodNotAllowed()))
+        const parsed = requestObject(request) else reason {
+            return .Some(answer(startedError(reason)))
+        }
+        var object = parsed
+        const pin = textField(&object, "pin")
+        const confirm = textField(&object, "confirm")
+        const allowed = RepairRequest { Pin = pin Confirm = confirm }
+        return .Some(start(&ui, .DataRepair(request = allowed)))
+    }
+    if request.Path == "/data-report" {
+        if !post return .Some(answer(methodNotAllowed()))
+        return .Some(answer(reportResponse(config, &ui)))
+    }
+    if request.Path == "/data-start" {
+        if !post return .Some(answer(methodNotAllowed()))
+        return .Some(answer(jsonResponse(200, verdictBody(startSystem(config)))))
+    }
+    .None
+}
+
+fn numberOf(&object json.Object, name String) i64 {
+    const value = object.Take(name)
+    match value {
+        None: 0
+        Some(found): match found {
+            Number(spelling): {
+                const number = parse.I64(spelling) else {
+                    return 0
+                }
+                number
+            }
+            _: 0
+        }
+    }
+}
+
+fn homesResponse(config Config, ui uiState) Response {
+    const local = format.Bool(config.LocalRelease != "")
+    const listed = homesJSON(config, ui.opened)
+    match listed {
+        Ok(homes): jsonResponse(
+            200,
+            "{" + field("homes", homes) + "," + field("local", local) + "}"
+        )
+        Err(reason): jsonResponse(
+            200,
+            "{" + field("homes", "[]") + "," + field("local", local) + "," +
+            field("message", bootkit.QuoteJSON(reason)) + "}"
+        )
+    }
+}
+
+fn unlockHomeResponse(config Config, &ui uiState, request Request) Response {
+    const parsed = requestObject(request) else reason {
+        return failedRequest(reason)
+    }
+    var object = parsed
+    const user = numberOf(&object, "uid")
+    const secret = textField(&object, "secret")
+    const recovery = boolField(&object, "recovery")
+    const unlocked = unlockHome(config, ui.opened, user, secret, recovery)
+    match unlocked {
+        Err(reason): jsonResponse(200, verdictBody(refused(reason)))
+        Ok: {
+            const name = format.I64(user)
+            if !ui.opened.Contains(name) {
+                ui.opened.Append($name)
+            }
+            jsonResponse(200, verdictBody(done("The files of the account are open.")))
+        }
+    }
+}
+
+fn sealedLogResponse(config Config, ui uiState, request Request) Response {
+    const user = parse.I64(queryValue(request.Query, "uid")) else {
+        return failedRequest("uid")
+    }
+    const read = sealedLog(config, ui.opened, user)
+    match read {
+        Err(reason): jsonResponse(200, verdictBody(refused(reason)))
+        Ok(log): jsonResponse(
+            200,
+            "{" + field("log", bootkit.QuoteJSON(log)) + "," + field("ok", "true") + "}"
+        )
+    }
+}
+
+// Routes the requests about the files of the accounts.
+fn routeHomes(config Config, &ui uiState, request Request) Option<routed> {
+    const get = request.Method == "GET"
+    const post = request.Method == "POST"
+    if request.Path == "/homes" {
+        if !get return .Some(answer(methodNotAllowed()))
+        return .Some(answer(homesResponse(config, ui)))
+    }
+    if request.Path == "/unlock-home" {
+        if !post return .Some(answer(methodNotAllowed()))
+        return .Some(answer(unlockHomeResponse(config, &ui, request)))
+    }
+    if request.Path == "/copy-home" {
+        if !post return .Some(answer(methodNotAllowed()))
+        const parsed = requestObject(request) else reason {
+            return .Some(answer(startedError(reason)))
+        }
+        var object = parsed
+        const user = numberOf(&object, "uid")
+        const copy = CopyRequest { User = user Open = ui.opened.Contains(format.I64(user)) }
+        return .Some(start(&ui, .CopyHome(request = copy)))
+    }
+    if request.Path == "/sealed-log" {
+        if !get return .Some(answer(methodNotAllowed()))
+        return .Some(answer(sealedLogResponse(config, ui, request)))
+    }
+    .None
+}
+
+fn connectResponse(config Config, &ui uiState, request Request) Response {
+    const parsed = requestObject(request) else reason {
+        return jsonResponse(
+            400,
+            "{" + field("error", bootkit.QuoteJSON(reason)) + "," + field("ok", "false") + "}"
+        )
+    }
+    var object = parsed
+    const ssid = textField(&object, "ssid")
+    const key = textField(&object, "psk")
+    ui.state = 1
+    ui.progress = -1
+    ui.message = "Connecting to " + ssid
+    const connected = wifiConnect(config.Iface, ssid, key)
+    match connected {
+        Err(reason): {
+            ui.state = 4
+            ui.message = text.Copy(reason)
+            jsonResponse(
+                200,
+                "{" + field("error", bootkit.QuoteJSON(reason)) + "," + field("ok", "false") +
+                "}"
+            )
+        }
+        Ok: {
+            ui.online = true
+            ui.state = 0
+            ui.message = "Connected"
+            jsonResponse(200, "{" + field("ok", "true") + "}")
+        }
+    }
+}
+
+// Routes the requests about the wireless network.
+fn routeWifi(config Config, &ui uiState, request Request) Option<Response> {
+    if request.Path == "/scan" {
+        if request.Method != "GET" return .Some(methodNotAllowed())
+        const scanned = wifiScan(config.Iface)
+        match scanned {
+            Ok(networks): {
+                return .Some(jsonResponse(200, networks))
+            }
+            Err(reason): {
+                return .Some(
+                    jsonResponse(500, "{" + field("error", bootkit.QuoteJSON(reason)) + "}")
+                )
+            }
+        }
+    }
+    if request.Path == "/connect" {
+        if request.Method != "POST" return .Some(methodNotAllowed())
+        return .Some(connectResponse(config, &ui, request))
+    }
+    .None
+}
+
+fn route(config Config, &ui uiState, request Request) routed {
+    const locking = routeLock(config, &ui, request)
+    match locking {
+        Some(response): {
+            return answer($response)
+        }
+        None: {}
+    }
+    const wifi = routeWifi(config, &ui, request)
+    match wifi {
+        Some(response): {
+            return answer($response)
+        }
+        None: {}
+    }
+    const homes = routeHomes(config, &ui, request)
+    match homes {
+        Some(found): {
+            return found
+        }
+        None: {}
+    }
+    const data = routeData(config, &ui, request)
+    match data {
+        Some(found): {
+            return found
+        }
+        None: {}
+    }
+    if request.Path == "/status" {
+        if request.Method != "GET" return answer(methodNotAllowed())
+        return answer(jsonResponse(200, statusBody(config, &ui)))
+    }
+    const job = jobFor(request.Path)
+    match job {
+        None: answer(notFound())
+        Some(found): {
+            if request.Method != "POST" return answer(methodNotAllowed())
+            start(&ui, $found)
+        }
+    }
+}
+
+task acceptLoop(
+    $listener own net.LocalListener,
+    $connections Sender<own net.TcpConnection>
+) void {
+    var listening = listener
+    while true {
+        const accepting = spawn net.AcceptLocal($listening)
+        const outcome = $accepting.wait()
+        const net.LocalAcceptOutcome { Listener Value } = outcome
+        listening = Listener
+        const connection = Value else {
+            return
+        }
+        const delivered = connections.send($connection)
+        delivered else {
+            return
+        }
+    }
+}
+
+task jobLoop($config Config, $jobs Receiver<Job>, $updates Sender<jobUpdate>) void {
+    while true {
+        const next = jobs.receive()
+        const job = next else {
+            return
+        }
+        const running = spawn runJob(config.Clone(), $job)
+        const outcome = $running.wait()
+        const JobResult { Value Check } = outcome
+        var update = jobUpdate { state = 3 progress = 100 message = "" check = Check }
+        match Value {
+            Ok(message): {
+                update.message = message
+            }
+            Err(reason): {
+                update.state = 4
+                update.progress = -1
+                update.message = reason
+            }
+        }
+        const delivered = updates.send($update)
+        delivered else {
+            return
+        }
+    }
+}
+
+task stopLoop($stops Sender<i32>) void {
+    const waiting = spawn linux.WaitTermination()
+    const signal = $waiting.wait()
+    // Nobody listening means the server is already going away.
+    discard stops.send(signal)
+}
+
+// A connection after its request was read: where to write the answer, and
+// the request when the client sent one that can be understood.
+struct received {
+    writer Option<own net.TcpWriter>
+    request Option<Request>
+}
+
+// Notes on a request who sent it.
+fn stamp($request Option<Request>, peer i64) Option<Request> {
+    match request {
+        None: .None
+        Some(found): {
+            var named = found
+            named.PeerUser = peer
+            .Some(named)
+        }
+    }
+}
+
+task receive($connection own net.TcpConnection) received {
+    var peer i64 = -1
+    const user = linux.PeerUser(net.ConnectionRuntimeHandle(connection))
+    match user {
+        Ok(found): {
+            peer = i64.From(found)
+        }
+        Err(error): {}
+    }
+    const pair = connection.Split() else {
+        return received { writer = .None request = .None }
+    }
+    const net.StreamPair { Reader Writer } = pair
+    const reading = spawn readRequest($Reader)
+    const read = $reading.wait()
+    const requestRead { reader request } = read
+    discard reader
+    const stamped = stamp($request, peer)
+    received { writer = .Some(Writer) request = stamped }
+}
+
+task reply($writer Option<own net.TcpWriter>, $message String) bool {
+    const stream = match writer {
+        None: {
+            return false
+        }
+        Some(found): found
+    }
+    const writing = spawn net.WriteAll($stream, $message)
+    const written = $writing.wait()
+    // A client that left before the answer has nothing to be told.
+    discard written
+    true
+}
+
+fn badRequest() Response {
+    Response {
+        Status = 400
+        ContentType = "text/plain; charset=utf-8"
+        Body = "400 Bad Request"
+    }
+}
+
+// Serves the API of the recovery on a Unix socket only root can open,
+// until the process is asked to stop.
+// Finds the id of a group in the group file.
+fn groupID(name String) Option<i64> {
+    const content = fs.ReadTextSync("/etc/group", 1048576) else {
+        return .None
+    }
+    var rest = cut(content, "\n")
+    while rest.before != "" || rest.found {
+        const entry = cut(rest.before, ":")
+        if entry.before == name {
+            const password = cut(entry.after, ":")
+            const id = cut(password.after, ":")
+            const number = parse.I64(id.before) else {
+                return .None
+            }
+            return .Some(number)
+        }
+        rest = cut(rest.after, "\n")
+    }
+    .None
+}
+
+// Lets only root open the socket, or root and the members of a group.
+fn protectSocket(socket String, group String) Result<void, String> {
+    if group == "" {
+        linux.ChangeMode(socket, 384) else {
+            return .Err("chmod " + socket + ": operation not permitted")
+        }
+        return .Ok
+    }
+    const id = groupID(group)
+    const found = match id {
+        None: {
+            return .Err(
+                "recovery socket group " + group + ": group: unknown group " + group
+            )
+        }
+        Some(value): value
+    }
+    linux.ChangeOwner(socket, -1, found) else {
+        return .Err("chown " + socket + ": operation not permitted")
+    }
+    linux.ChangeMode(socket, 432) else {
+        return .Err("chmod " + socket + ": operation not permitted")
+    }
+    .Ok
+}
+
+task Serve($config Config, $socket String, $group String) Result<void, String> {
+    // A socket left by a previous run would refuse the new listener.
+    discard fs.RemoveFile(socket)
+    const listener = net.ListenLocal(text.Copy(socket)) else {
+        return .Err("listen unix " + socket + ": bind: address already in use")
+    }
+    protectSocket(socket, group) else reason {
+        return .Err(reason)
+    }
+    discard linux.HoldTermination()
+    const Channel { sender as connectionsIn receiver as connections } =
+        channel<own net.TcpConnection>(0)
+    const Channel { sender as jobsIn receiver as jobs } = channel<Job>(1)
+    const Channel { sender as updatesIn receiver as updates } = channel<jobUpdate>(4)
+    const Channel { sender as stopsIn receiver as stops } = channel<i32>(1)
+    const accepting = spawn acceptLoop($listener, $connectionsIn)
+    const working = spawn jobLoop(config.Clone(), $jobs, $updatesIn)
+    const stopping = spawn stopLoop($stopsIn)
+    var ui = uiState {
+        state = 0
+        progress = -1
+        message = ""
+        online = false
+        reasonRead = false
+        reason = Reason { Code = "" Cause = "" }
+        opened = bootkit.NoNames()
+        checked = false
+        lastCheck = noCheck()
+    }
+    var running = true
+    while running {
+        select {
+            const connection = connections.receive(): {
+                const receiving = spawn receive($connection)
+                const got = $receiving.wait()
+                const received { writer request } = got
+                const result = match request {
+                    None: answer(badRequest())
+                    Some(found): route(config, &ui, found)
+                }
+                const routed { response job } = result
+                const replying = spawn reply($writer, renderResponse(response))
+                const replied = $replying.wait()
+                discard replied
+                match job {
+                    None: {}
+                    Some(found): {
+                        const queued = jobsIn.send(found)
+                        match queued {
+                            Ok: {}
+                            Err(error): {
+                                ui.state = 4
+                            }
+                        }
+                    }
+                }
+            }
+            const update = updates.receive(): {
+                const jobUpdate { state progress message check } = update
+                ui.state = state
+                ui.progress = progress
+                ui.message = message
+                match check {
+                    None: {}
+                    Some(found): {
+                        ui.lastCheck = found
+                        ui.checked = true
+                    }
+                }
+            }
+            const signal = stops.receive(): {
+                discard signal
+                running = false
+            }
+            else error: {
+                running = false
+            }
+        }
+    }
+    discard accepting
+    discard working
+    discard stopping
+    discard fs.RemoveFile(socket)
+    .Ok
+}

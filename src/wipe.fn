@@ -1,0 +1,283 @@
+package sinty.recovery
+
+import bootkit
+import linux
+import std.fs
+import std.text
+
+fn dataMarker() String {
+    ".atom-var"
+}
+
+fn installMarker() String {
+    ".atom-install-id"
+}
+
+// What a path is, without following a final symbolic link.
+enum pathKind {
+    Missing
+    Regular
+    Directory
+    Other
+}
+
+fn kindOf(path String) pathKind {
+    const status = linux.LinkStatus(path) else {
+        return .Missing
+    }
+    if status.IsRegular() return .Regular
+    if status.IsDirectory() return .Directory
+    .Other
+}
+
+fn isRegular(path String) bool {
+    match kindOf(path) {
+        Regular: true
+        _: false
+    }
+}
+
+fn isMissing(path String) bool {
+    match kindOf(path) {
+        Missing: true
+        _: false
+    }
+}
+
+fn isDirectory(path String) bool {
+    match kindOf(path) {
+        Directory: true
+        _: false
+    }
+}
+
+fn lowerHexText(value String) bool {
+    var index u64 = 0
+    while index < text.ByteLen(value) {
+        const code = bootkit.ByteAt(value, index)
+        const digit = code >= 48 && code <= 57
+        const letter = code >= 97 && code <= 102
+        if !digit && !letter return false
+        index += 1
+    }
+    true
+}
+
+fn missingError(path String) String {
+    "lstat " + path + ": no such file or directory"
+}
+
+// Reads the identity an installation writes on its partitions: thirty-two
+// lowercase hexadecimal digits in a regular file.
+fn readInstallID(path String) Result<String, String> {
+    if isMissing(path) return .Err(missingError(path))
+    if !isRegular(path) return .Err("not a regular file")
+    const content = fs.ReadTextSync(path, 4096) else {
+        return .Err("read " + path + ": input/output error")
+    }
+    const id = bootkit.Trim(content)
+    if text.ByteLen(id) != 32 || !lowerHexText(id) return .Err("invalid install ID")
+    .Ok(id)
+}
+
+fn requireRealDirectory(path String, label String, optional bool) Result<void, String> {
+    match kindOf(path) {
+        Missing: {
+            if optional return .Ok
+            .Err(label + ": " + missingError(path))
+        }
+        Directory: .Ok
+        _: .Err(label + " is not a real directory")
+    }
+}
+
+// Returns a path without a trailing slash or doubled slashes.
+fn cleanPath(path String) String {
+    var out = ""
+    var previous u64 = 0
+    var index u64 = 0
+    while index < text.ByteLen(path) {
+        const code = bootkit.ByteAt(path, index)
+        if code != 47 || previous != 47 {
+            out += bootkit.Slice(path, index, index + 1)
+        }
+        previous = code
+        index += 1
+    }
+    const size = text.ByteLen(out)
+    if size > 1 && bootkit.ByteAt(out, size - 1) == 47 return bootkit.Slice(out, 0, size - 1)
+    out
+}
+
+// Checks that the data partition holds the directories and the system
+// slots an installation has.
+fn checkLayout(data String) Result<void, String> {
+    const boot = data + "/boot"
+    requireRealDirectory(boot, "atom-data boot directory", false) else reason {
+        return .Err(reason)
+    }
+    const rootfs = boot + "/rootfs"
+    requireRealDirectory(rootfs, "atom-data rootfs slots", false) else reason {
+        return .Err(reason)
+    }
+    const lib = data + "/lib"
+    requireRealDirectory(lib, "atom-data lib directory", true) else reason {
+        return .Err(reason)
+    }
+    requireRealDirectory(lib + "/sinty", "key-custody directory", true) else reason {
+        return .Err(reason)
+    }
+    var artifacts = bootkit.NoNames()
+    artifacts.Append("deployment.json")
+    artifacts.Append("rootfs-active.erofs")
+    artifacts.Append("rootfs-active.hash")
+    var index = 0
+    while index < artifacts.Len() {
+        const name = artifacts.At(index)
+        if !isRegular(rootfs + "/" + name) {
+            return .Err("atom-data rootfs artifact " + name + " missing")
+        }
+        index += 1
+    }
+    .Ok
+}
+
+// Checks that the data directory is the mounted data partition of this very
+// installation before anything in it is removed.
+fn validateDataDir(config Config, requireMount bool) Result<void, String> {
+    const data = text.Copy(config.DataDir)
+    if data == "" || !text.StartsWith(data, "/") || cleanPath(data) == "/" {
+        return .Err("unsafe or missing atom-data path")
+    }
+    if isMissing(data) return .Err("open atom-data: " + missingError(data))
+    if !isDirectory(data) return .Err("atom-data path is not a directory mountpoint")
+    const marker = data + "/" + dataMarker()
+    if isMissing(marker) return .Err("atom-data marker missing: " + missingError(marker))
+    if !isRegular(marker) return .Err("atom-data marker is not a regular file")
+    const dataID = readInstallID(data + "/" + installMarker()) else reason {
+        return .Err("read atom-data install ID: " + reason)
+    }
+    const espID = readInstallID(config.Dirs.ESP + "/state/install-id") else reason {
+        return .Err("read system partition install ID: " + reason)
+    }
+    if dataID != espID return .Err("installed volume IDs do not match")
+    checkLayout(data) else reason {
+        return .Err(reason)
+    }
+    if requireMount {
+        const mounted = linux.LinkStatus(data) else {
+            return .Err("atom-data is not a distinct mounted filesystem")
+        }
+        const parent = linux.Status(parentOf(cleanPath(data))) else {
+            return .Err("stat atom-data parent: " + missingError(parentOf(cleanPath(data))))
+        }
+        if mounted.Device == parent.Device {
+            return .Err("atom-data is not a distinct mounted filesystem")
+        }
+    }
+    .Ok
+}
+
+// Removes a file, or a directory with everything under it, never following
+// a symbolic link: a link is removed, what it points at is left alone.
+fn removeAll(path String) Result<void, String> {
+    match kindOf(path) {
+        Missing: .Ok
+        Directory: {
+            const names = bootkit.ChildNames(path)
+            var index = 0
+            while index < names.Len() {
+                removeAll(path + "/" + names.At(index)) else reason {
+                    return .Err(reason)
+                }
+                index += 1
+            }
+            fs.RemoveEmptyDirectory(path) else {
+                return .Err("remove " + path + ": directory not empty")
+            }
+            .Ok
+        }
+        _: {
+            fs.RemoveFile(path) else {
+                return .Err("remove " + path + ": operation not permitted")
+            }
+            .Ok
+        }
+    }
+}
+
+fn syncDirectory(path String) Result<void, String> {
+    linux.SyncPath(path) else {
+        return .Err("sync " + path + ": input/output error")
+    }
+    linux.Sync()
+    .Ok
+}
+
+// Removes everything in a directory but the names to keep.
+fn removeChildrenExcept(directory String, keep bootkit.Names) Result<void, String> {
+    if !isDirectory(directory) return .Err("open " + directory + ": not a directory")
+    const names = bootkit.ChildNames(directory)
+    var index = 0
+    while index < names.Len() {
+        const name = names.At(index)
+        index += 1
+        if keep.Contains(name) continue
+        removeAll(directory + "/" + name) else reason {
+            return .Err("remove " + name + ": " + reason)
+        }
+    }
+    syncDirectory(directory)
+}
+
+fn keeping(names String) bootkit.Names {
+    var out = bootkit.NoNames()
+    var rest = cut(names, " ")
+    while rest.before != "" {
+        out.Append(text.Copy(rest.before))
+        rest = cut(rest.after, " ")
+    }
+    out
+}
+
+fn scrubBootArtifacts(config Config) Result<void, String> {
+    const boot = config.DataDir + "/boot"
+    removeChildrenExcept(boot, keeping("efi rootfs")) else reason {
+        return .Err("scrub boot directory: " + reason)
+    }
+    const slots = "deployment.json deployment.json.bak rootfs-active.erofs rootfs-active.hash " +
+        "rootfs-next.erofs rootfs-next.hash rootfs-prev.erofs rootfs-prev.hash"
+    removeChildrenExcept(boot + "/rootfs", keeping(slots)) else reason {
+        return .Err("scrub rootfs slots: " + reason)
+    }
+    .Ok
+}
+
+// Removes the user data that can go before the keys are destroyed, keeping
+// the system slots, the markers and the key custody directory.
+fn prepareDataWipe(config Config, requireMount bool) Result<void, String> {
+    validateDataDir(config, requireMount) else reason {
+        return .Err(reason)
+    }
+    scrubBootArtifacts(config) else reason {
+        return .Err(reason)
+    }
+    const kept = "boot " + dataMarker() + " " + installMarker() + " lib"
+    removeChildrenExcept(config.DataDir, keeping(kept)) else reason {
+        return .Err(reason)
+    }
+    const lib = config.DataDir + "/lib"
+    fs.CreateDirectory(lib + "/sinty") else {
+        return .Err("preserve key custody: mkdir " + lib + "/sinty: input/output error")
+    }
+    removeChildrenExcept(lib, keeping("sinty"))
+}
+
+// Removes what is left of the user data once the keys are destroyed.
+fn finishDataWipe(config Config, requireMount bool) Result<void, String> {
+    validateDataDir(config, requireMount) else reason {
+        return .Err(reason)
+    }
+    const kept = "boot " + dataMarker() + " " + installMarker()
+    removeChildrenExcept(config.DataDir, keeping(kept))
+}

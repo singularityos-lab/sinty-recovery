@@ -1,0 +1,246 @@
+package sinty.recovery
+
+import bootkit
+import std.format
+import std.fs
+import std.text
+import std.time
+
+// What the recovery knows about the computer it repairs.
+struct Config {
+    // Names the wireless interface to bring up, as in wlan0.
+    Iface String
+    // Names the deployment record.
+    Record String
+    // Names the mounted data partition that destructive repairs act on.
+    DataDir String
+    ManifestURL String
+    RevocationURL String
+    // Names the file that holds the root public key of the image.
+    RootKeyPath String
+    // Names the signed boot loader the image carries, and its signature.
+    LoaderImage String
+    LoaderSig String
+    Dirs bootkit.StageDirs
+    // Names a data partition that was found but cannot be mounted.
+    BrokenData String
+    // Names a release directory on the drive the recovery runs from.
+    LocalRelease String
+    // Names where files copied off the computer go.
+    RescueDir String
+    // Names the key tool that owns the lock bit and the PIN check.
+    KeyTool String
+    // Limits the API to the unlock consent, for the running system.
+    Runtime bool
+    // Fixes the owner for PIN checks; below 1000 the caller is the owner.
+    OwnerUser i64
+
+    fn Clone(self) Config {
+        Config {
+            Iface = text.Copy(self.Iface)
+            Record = text.Copy(self.Record)
+            DataDir = text.Copy(self.DataDir)
+            ManifestURL = text.Copy(self.ManifestURL)
+            RevocationURL = text.Copy(self.RevocationURL)
+            RootKeyPath = text.Copy(self.RootKeyPath)
+            LoaderImage = text.Copy(self.LoaderImage)
+            LoaderSig = text.Copy(self.LoaderSig)
+            Dirs = bootkit.StageDirs {
+                Rootfs = text.Copy(self.Dirs.Rootfs)
+                ESP = text.Copy(self.Dirs.ESP)
+                Firmware = text.Copy(self.Dirs.Firmware)
+            }
+            BrokenData = text.Copy(self.BrokenData)
+            LocalRelease = text.Copy(self.LocalRelease)
+            RescueDir = text.Copy(self.RescueDir)
+            KeyTool = text.Copy(self.KeyTool)
+            Runtime = self.Runtime
+            OwnerUser = self.OwnerUser
+        }
+    }
+}
+
+// Why the computer started the recovery instead of the system.
+struct Reason {
+    Code String
+    Cause String
+}
+
+// Reads the reason the boot left on the ESP and removes the file, so it is
+// reported for this start only.
+fn takeReason(config Config) Reason {
+    const path = config.Dirs.ESP + "/state/recovery-reason"
+    const content = fs.ReadTextSync(path, 65536) else {
+        return Reason { Code = "" Cause = "" }
+    }
+    // The reason is consumed whether or not the file can be removed.
+    discard fs.RemoveFile(path)
+    const line = cut(bootkit.Trim(content), "\n")
+    const parts = cut(line.before, ": ")
+    if !parts.found return Reason { Code = "" Cause = text.Copy(line.before) }
+    Reason { Code = text.Copy(parts.before) Cause = text.Copy(parts.after) }
+}
+
+// What the owner typed to allow a repair that can remove files.
+struct RepairRequest {
+    Pin String
+    Confirm String
+}
+
+// Which account to copy, and whether its files were opened.
+struct CopyRequest {
+    User i64
+    Open bool
+}
+
+// A long operation the API starts and reports on.
+enum Job {
+    Reinstall
+    Repair
+    Rollback
+    RepairLoader
+    DataCheck
+    DataRepair(request RepairRequest)
+    CopyHome(request CopyRequest)
+}
+
+// Says what a job is doing while it runs.
+fn jobVerb(job Job) String {
+    match job {
+        Reinstall: "Reinstalling"
+        Repair: "Repairing"
+        Rollback: "Rolling back"
+        RepairLoader: "Repairing the boot loader"
+        DataCheck: "Checking the data partition"
+        DataRepair(request): "Repairing the data partition"
+        CopyHome(request): "Copying the files"
+    }
+}
+
+fn stageRequest(config Config) StageRequest {
+    var manifest = text.Copy(config.ManifestURL)
+    if config.LocalRelease != "" {
+        manifest = fileScheme() + config.LocalRelease + "/manifest.json"
+    }
+    StageRequest {
+        Record = text.Copy(config.Record)
+        Dirs = bootkit.StageDirs {
+            Rootfs = text.Copy(config.Dirs.Rootfs)
+            ESP = text.Copy(config.Dirs.ESP)
+            Firmware = text.Copy(config.Dirs.Firmware)
+        }
+        ManifestURL = manifest
+        RevocationURL = text.Copy(config.RevocationURL)
+        LocalDir = text.Copy(config.LocalRelease)
+        Foreign = config.LocalRelease != ""
+        Now = time.Now().Unix()
+    }
+}
+
+// Installs the newest release, from the drive when the recovery runs from
+// one and from the network otherwise, and arms its first boot.
+task reinstall($config Config) Result<String, String> {
+    const rootKey = fs.ReadBytesSync(config.RootKeyPath, 4096) else {
+        return .Err("recovery reinstall: read ROOT key " + config.RootKeyPath)
+    }
+    const work = fs.CreateTempDirectory(config.Dirs.Rootfs, "stage-") else {
+        return .Err("recovery reinstall: no work directory")
+    }
+    const staging = spawn Stage(stageRequest(config), $rootKey, text.Copy(work))
+    const outcome = $staging.wait()
+    // The work directory only holds the files the manifest was read from.
+    discard fs.RemoveTree(work, 64, 4)
+    const message = outcome else reason {
+        return .Err("recovery reinstall: " + reason)
+    }
+    bootkit.SyncBootState(config.Record, config.Dirs) else reason {
+        return .Err("recovery reinstall: sync boot-state: " + reason)
+    }
+    .Ok(message)
+}
+
+fn repair(config Config) Result<String, String> {
+    const record = loadRecord(config.Record) else reason {
+        return .Err(reason)
+    }
+    if record.RootFS.LastKnownGood == "" {
+        return .Err("no last_known_good to repair to; a network reinstall is required")
+    }
+    bootkit.RollbackRelease(config.Record, config.Dirs)
+}
+
+fn repairLoader(config Config) Result<String, String> {
+    const missing = ": no such file or directory"
+    const image = fs.ReadBytesSync(config.LoaderImage, 67108864) else {
+        return .Err(
+            "this recovery image carries no boot loader: open " + config.LoaderImage + missing
+        )
+    }
+    const signature = fs.ReadBytesSync(config.LoaderSig, 4096) else {
+        return .Err(
+            "this recovery image carries no boot loader signature: open " + config.LoaderSig +
+            missing
+        )
+    }
+    const rootKey = fs.ReadBytesSync(config.RootKeyPath, 4096) else {
+        return .Err("read ROOT key " + config.RootKeyPath)
+    }
+    bootkit.RepairLoader(config.Dirs, image, signature, rootKey, time.Now().Unix())
+}
+
+// What a job leaves: the sentence for the owner or the reason it failed,
+// and the check of the data partition it made, if any.
+struct JobResult {
+    Value Result<String, String>
+    Check Option<bootkit.Repair>
+}
+
+fn plain($value Result<String, String>) JobResult {
+    JobResult { Value = value Check = .None }
+}
+
+fn checkJob(config Config) JobResult {
+    const checked = dataCheck(config)
+    match checked {
+        Err(reason): plain(.Err(reason))
+        Ok(check): JobResult {
+            Value = .Ok(checkSentence(check.Verdict))
+            Check = .Some(check)
+        }
+    }
+}
+
+fn repairJob(config Config, pin String, confirm String) JobResult {
+    const outcome = dataRepair(config, pin, confirm)
+    const RepairOutcome { Ok Message Check } = outcome
+    if Ok return JobResult { Value = .Ok(Message) Check = Check }
+    JobResult { Value = .Err(Message) Check = Check }
+}
+
+fn copyJob(config Config, request CopyRequest) Result<String, String> {
+    var opened = bootkit.NoNames()
+    if request.Open {
+        opened.Append(format.I64(request.User))
+    }
+    const target = copyHome(config, opened, request.User) else reason {
+        return .Err(reason)
+    }
+    .Ok("The files were copied to " + target + ".")
+}
+
+// Runs one job to its end.
+task runJob($config Config, $job Job) JobResult {
+    match job {
+        Reinstall: {
+            const running = spawn reinstall($config)
+            const outcome = $running.wait()
+            plain($outcome)
+        }
+        Repair: plain(repair(config))
+        Rollback: plain(bootkit.RollbackRelease(config.Record, config.Dirs))
+        RepairLoader: plain(repairLoader(config))
+        DataCheck: checkJob(config)
+        DataRepair(request): repairJob(config, request.Pin, request.Confirm)
+        CopyHome(request): plain(copyJob(config, request))
+    }
+}

@@ -1,0 +1,68 @@
+package sinty.recovery
+
+import bootkit
+import download
+import linux
+import std.fs
+import std.text
+
+fn fileScheme() String {
+    "file://"
+}
+
+// Returns the path a `file://` address names, or nothing for any other.
+fn localPath(url String) Option<String> {
+    if !text.StartsWith(url, fileScheme()) return .None
+    .Some(bootkit.Slice(url, text.ByteLen(fileScheme()), text.ByteLen(url)))
+}
+
+fn parentOf(path String) String {
+    var end = text.ByteLen(path)
+    while end > 0 && bootkit.ByteAt(path, end - 1) != 47 {
+        end -= 1
+    }
+    if end <= 1 return "/"
+    bootkit.Slice(path, 0, end - 1)
+}
+
+fn copyLocal(source String, destination String) Result<u64, String> {
+    const size = fs.Size(source) else {
+        return .Err("open " + source + ": no such file or directory")
+    }
+    const staged = destination + ".tmp"
+    fs.CopyFile(source, staged) else {
+        return .Err("copy " + source + ": input/output error")
+    }
+    linux.SyncPath(staged) else {
+        return .Err("sync " + staged + ": input/output error")
+    }
+    fs.Replace(staged, destination) else {
+        return .Err("rename " + staged + ": input/output error")
+    }
+    linux.SyncPath(parentOf(destination)) else {
+        return .Err("sync " + parentOf(destination) + ": input/output error")
+    }
+    .Ok(size)
+}
+
+// Brings a resource to a file: from the drive for a `file://` address,
+// from the network for any other. Reports the bytes stored.
+task FetchTo($url String, $destination String) Result<u64, String> {
+    const local = localPath(url)
+    match local {
+        Some(path): copyLocal(path, destination)
+        None: {
+            const address = text.Copy(url)
+            const target = text.Copy(destination)
+            const fetching = spawn download.FetchTo($address, $target)
+            const outcome = $fetching.wait()
+            const size = outcome else error {
+                return .Err("fetch " + url + ": " + download.Describe(error))
+            }
+            linux.SyncPath(parentOf(destination)) else {
+                return .Err("sync " + parentOf(destination) + ": input/output error")
+            }
+            .Ok(size)
+        }
+    }
+}

@@ -1,6 +1,3 @@
-[submodule "ui/cairo/subprojects/singularity-loginui"]
-	path = ui/cairo/subprojects/singularity-loginui
-	url = https://github.com/singularityos-lab/singularity-loginui.git
 [submodule "deps/sinty-initramfs"]
 	path = deps/sinty-initramfs
 	url = https://github.com/singularityos-lab/sinty-initramfs

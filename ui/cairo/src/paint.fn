@@ -1,0 +1,384 @@
+package main
+
+extern c fn displayOpenNative() *void as recovery_display_open
+
+extern c fn displayWidthNative(display *void) i32 as recovery_display_width
+
+extern c fn displayHeightNative(display *void) i32 as recovery_display_height
+
+extern c fn displayBeginNative(
+    display *void,
+    index i32
+) *void as recovery_display_begin
+
+extern c fn displayShowNative(
+    display *void,
+    context *void,
+    index i32
+) void as recovery_display_show
+
+extern c fn canvasOpenNative(
+    width i32,
+    height i32
+) *void as recovery_canvas_open
+
+extern c fn canvasSaveNative(
+    context *void,
+    path String
+) i32 as recovery_canvas_save
+
+extern c fn paintNative(
+    context *void,
+    red f64,
+    green f64,
+    blue f64
+) void as recovery_paint
+
+extern c fn fillNative(
+    context *void,
+    x f64,
+    y f64,
+    width f64,
+    height f64,
+    radius f64,
+    red f64,
+    green f64,
+    blue f64,
+    alpha f64
+) void as recovery_fill
+
+extern c fn outlineNative(
+    context *void,
+    x f64,
+    y f64,
+    width f64,
+    height f64,
+    radius f64,
+    red f64,
+    green f64,
+    blue f64,
+    alpha f64,
+    line f64
+) void as recovery_outline
+
+extern c fn textNative(
+    context *void,
+    font String,
+    value String,
+    x f64,
+    y f64,
+    align i32,
+    red f64,
+    green f64,
+    blue f64
+) void as recovery_text
+
+extern c fn textHeightNative(
+    context *void,
+    font String,
+    value String
+) i32 as recovery_text_height
+
+// A colour as red, green and blue, each from 0 to 1.
+struct Color {
+    // Holds the red share.
+    R f64
+    // Holds the green share.
+    G f64
+    // Holds the blue share.
+    B f64
+}
+
+fn background() Color {
+    Color { R = 0.05 G = 0.06 B = 0.09 }
+}
+
+fn foreground() Color {
+    Color { R = 0.92 G = 0.94 B = 0.98 }
+}
+
+fn dim() Color {
+    Color { R = 0.55 G = 0.58 B = 0.66 }
+}
+
+fn accent() Color {
+    Color { R = 0.30 G = 0.55 B = 0.95 }
+}
+
+fn warning() Color {
+    Color { R = 0.90 G = 0.35 B = 0.30 }
+}
+
+fn left() i32 {
+    0
+}
+
+fn centre() i32 {
+    1
+}
+
+fn right() i32 {
+    2
+}
+
+// A drawing in progress on a screen buffer or an image, with the size of
+// the screen it is laid out for.
+struct Painter {
+    context *void
+    width f64
+    height f64
+
+    fn paint(self, color Color) void {
+        // SAFETY: the context is a live Cairo context this drawing owns.
+        unsafe {
+            paintNative(self.context, color.R, color.G, color.B)
+        }
+    }
+
+    fn box(
+        self,
+        x f64,
+        y f64,
+        width f64,
+        height f64,
+        color Color,
+        alpha f64
+    ) void {
+        // SAFETY: the context is a live Cairo context this drawing owns.
+        unsafe {
+            fillNative(
+                self.context,
+                x,
+                y,
+                width,
+                height,
+                10.0,
+                color.R,
+                color.G,
+                color.B,
+                alpha
+            )
+        }
+    }
+
+    fn outline(
+        self,
+        x f64,
+        y f64,
+        width f64,
+        height f64,
+        color Color
+    ) void {
+        // SAFETY: the context is a live Cairo context this drawing owns.
+        unsafe {
+            outlineNative(
+                self.context,
+                x,
+                y,
+                width,
+                height,
+                10.0,
+                color.R,
+                color.G,
+                color.B,
+                0.9,
+                2.0
+            )
+        }
+    }
+
+    fn text(
+        self,
+        font String,
+        value String,
+        x f64,
+        y f64,
+        align i32,
+        color Color
+    ) void {
+        // SAFETY: the context is a live Cairo context this drawing owns.
+        unsafe {
+            textNative(
+                self.context,
+                font,
+                value,
+                x,
+                y,
+                align,
+                color.R,
+                color.G,
+                color.B
+            )
+        }
+    }
+
+    fn textHeight(self, font String, value String) f64 {
+        var measured i32 = 0
+        // SAFETY: the context is a live Cairo context this drawing owns.
+        unsafe {
+            measured = textHeightNative(self.context, font, value)
+        }
+        f64.From(measured)
+    }
+
+    // Draws a text centred in the height of a box: the text is placed by
+    // its top, so its height is measured first.
+    fn middle(
+        self,
+        font String,
+        value String,
+        x f64,
+        top f64,
+        height f64,
+        align i32,
+        color Color
+    ) void {
+        const measured = self.textHeight(font, value)
+        self.text(font, value, x, top + (height - measured) / 2.0, align, color)
+    }
+
+    // Draws a text whose bottom sits at a given height.
+    fn above(
+        self,
+        font String,
+        value String,
+        x f64,
+        bottom f64,
+        align i32,
+        color Color
+    ) void {
+        const measured = self.textHeight(font, value)
+        self.text(font, value, x, bottom - measured, align, color)
+    }
+}
+
+extern c fn secretOpenNative(capacity i32) *void as recovery_secret_open
+
+extern c fn secretPushNative(
+    secret *void,
+    value i32
+) bool as recovery_secret_push
+
+extern c fn secretPopNative(secret *void) void as recovery_secret_pop
+
+extern c fn secretLengthNative(secret *void) i32 as recovery_secret_length
+
+extern c fn secretClearNative(secret *void) void as recovery_secret_clear
+
+extern c fn secretTextNative(secret *void) String as recovery_secret_text
+
+// A typed secret kept outside managed memory, so that clearing it zeroes
+// every byte it held.
+struct Secret {
+    handle *void
+
+    fn push(self, value u64) void {
+        const code = i32.From(value) else {
+            return
+        }
+        // SAFETY: the handle comes from newSecret and is never freed.
+        unsafe {
+            // A full buffer keeps what it has, as the entry field does.
+            discard secretPushNative(self.handle, code)
+        }
+    }
+
+    fn pop(self) void {
+        // SAFETY: the handle comes from newSecret and is never freed.
+        unsafe {
+            secretPopNative(self.handle)
+        }
+    }
+
+    fn length(self) i32 {
+        var out i32 = 0
+        // SAFETY: the handle comes from newSecret and is never freed.
+        unsafe {
+            out = secretLengthNative(self.handle)
+        }
+        out
+    }
+
+    fn clear(self) void {
+        // SAFETY: the handle comes from newSecret and is never freed.
+        unsafe {
+            secretClearNative(self.handle)
+        }
+    }
+
+    fn reveal(self) String {
+        var out String = ""
+        // SAFETY: the handle comes from newSecret and is never freed.
+        unsafe {
+            out = secretTextNative(self.handle)
+        }
+        out
+    }
+}
+
+fn newSecret(capacity i32) Secret {
+    // SAFETY: opening takes no pointer and returns a buffer or null.
+    unsafe {
+        return Secret { handle = secretOpenNative(capacity) }
+    }
+}
+
+// A screen taken over with DRM.
+struct Display {
+    handle *void
+
+    fn width(self) f64 {
+        var size i32 = 0
+        // SAFETY: the handle comes from openDisplay and is never freed.
+        unsafe {
+            size = displayWidthNative(self.handle)
+        }
+        f64.From(size)
+    }
+
+    fn height(self) f64 {
+        var size i32 = 0
+        // SAFETY: the handle comes from openDisplay and is never freed.
+        unsafe {
+            size = displayHeightNative(self.handle)
+        }
+        f64.From(size)
+    }
+
+    // Draws a frame into buffer `index` and shows it.
+    fn show(self, app App, index i32) void {
+        // SAFETY: the display is live and show releases the context.
+        unsafe {
+            const painter = Painter {
+                context = displayBeginNative(self.handle, index)
+                width = app.width
+                height = app.height
+            }
+            render(painter, app)
+            displayShowNative(self.handle, painter.context, index)
+        }
+    }
+}
+
+fn openDisplay() Option<Display> {
+    // SAFETY: opening takes no pointer and returns a display or null.
+    unsafe {
+        const display = Display { handle = displayOpenNative() }
+        if isNull(display.handle) return .None
+        return .Some(display)
+    }
+}
+
+// Draws a frame into an image and writes it as a PNG file.
+fn savePicture(app App, path String) bool {
+    // SAFETY: the context is opened here, drawn and released by the save.
+    unsafe {
+        const painter = Painter {
+            context = canvasOpenNative(1600, 900)
+            width = app.width
+            height = app.height
+        }
+        render(painter, app)
+        return canvasSaveNative(painter.context, path) == 0
+    }
+}

@@ -1,0 +1,490 @@
+package main
+
+import std.text
+
+fn refreshStatus(&app App) void {
+    match app.core.status() {
+        Some(status): {
+            app.status = status
+        }
+        None: {}
+    }
+}
+
+fn refreshLock(&app App) void {
+    match app.core.lockState() {
+        Some(lock): {
+            app.lock = lock
+            app.lockRead = true
+        }
+        None: {
+            app.lock = unknownLock()
+            app.lockRead = false
+        }
+    }
+}
+
+fn refreshData(&app App) void {
+    match app.core.dataState() {
+        Some(data): {
+            if data.is("unrepairable") && !app.data.is("unrepairable") {
+                app.dataSelected = 2
+            }
+            app.data = data
+        }
+        None: {}
+    }
+}
+
+fn refreshPairing(&app App) void {
+    match app.core.pairing() {
+        Some(pairing): {
+            app.pairing = pairing
+            app.pairRead = true
+            app.pairNote = ""
+        }
+        None: {
+            app.pairing = noPairing()
+            app.pairRead = false
+            if text.ByteLen(app.pairNote) == 0 {
+                app.pairNote = "The pairing state could not be read, " +
+                    "so no code is shown."
+            }
+        }
+    }
+}
+
+fn goWifi(&app App) void {
+    app.screen = wifiScreen()
+    app.networks = app.core.scan()
+    app.networkSelected = 0
+    app.toast = ""
+}
+
+// Opens the debug bridge screen with a fresh pairing session.
+fn goPairing(&app App) void {
+    app.toast = ""
+    app.pairNote = ""
+    app.pairing = noPairing()
+    app.screen = pairingScreen()
+    refreshPairing(&app)
+    if !app.pairRead || app.pairing.locked() || app.pairing.active return
+    if app.core.startPairing() {
+        refreshPairing(&app)
+        return
+    }
+    app.pairRead = false
+    app.pairing = noPairing()
+    app.pairNote = "The debug bridge did not accept a pairing session, " +
+        "so no code is shown."
+}
+
+fn wrapped(value i32, count i32, step i32) i32 {
+    (value + count + step) % count
+}
+
+fn chooseRepair(&app App) void {
+    if app.status.state == working() {
+        app.say("Wait for the check to finish.")
+        return
+    }
+    if app.data.fixed {
+        app.say("The data partition was already repaired.")
+        return
+    }
+    if text.ByteLen(app.data.verdict) == 0 {
+        if app.core.checkData() {
+            app.say("Checking the data partition first.")
+            return
+        }
+        app.say("The check could not start.")
+        return
+    }
+    if app.data.is("clean") {
+        app.say("There is nothing to repair.")
+        return
+    }
+    if app.data.is("unrepairable") {
+        app.say("This data partition cannot be repaired. Nothing was changed.")
+        return
+    }
+    chooseRiskyRepair(&app)
+}
+
+fn chooseRiskyRepair(&app App) void {
+    if app.data.is("accounting") {
+        if app.core.repairData("", "") {
+            app.toast = ""
+            app.screen = progressScreen()
+            return
+        }
+        app.say("The repair could not start.")
+        return
+    }
+    if !app.data.pin {
+        app.say("The owner's PIN cannot be checked here. Nothing was changed.")
+        return
+    }
+    app.clearEntry()
+    app.toast = ""
+    app.resetKeyboard(false)
+    app.screen = dataPinScreen()
+}
+
+fn startSystem(&app App) void {
+    const answer = app.core.startSystem()
+    if answer.ok {
+        app.say(answer.message + " Press F12 to restart.")
+        return
+    }
+    app.say(answer.message)
+}
+
+fn checkAgain(&app App) void {
+    if app.status.state == working() return
+    if app.core.checkData() {
+        app.toast = ""
+        return
+    }
+    app.say("The check could not start.")
+}
+
+fn chooseData(&app App) void {
+    const chosen = app.dataSelected
+    if chosen == 0 {
+        chooseRepair(&app)
+        return
+    }
+    if chosen == 1 {
+        checkAgain(&app)
+        return
+    }
+    if chosen == 2 {
+        app.say(app.core.saveReport().message)
+        return
+    }
+    if chosen == 3 {
+        startSystem(&app)
+        return
+    }
+    app.toast = ""
+    app.screen = menuScreen()
+}
+
+fn onDataMenu(&app App, event i32) void {
+    if event == upKey() {
+        app.dataSelected = wrapped(app.dataSelected, 5, -1)
+    }
+    if event == downKey() {
+        app.dataSelected = wrapped(app.dataSelected, 5, 1)
+    }
+    if event == enterKey() {
+        chooseData(&app)
+    }
+}
+
+// Leaves a PIN screen for the confirmation word once a PIN is typed.
+fn pinTyped(&app App, next i32) void {
+    if app.pin.length() < 4 {
+        app.say("Enter the owner's PIN before continuing.")
+        return
+    }
+    app.toast = ""
+    app.clearWord()
+    app.keyShift = true
+    app.screen = next
+}
+
+fn onDataPin(&app App, event i32) void {
+    if event == backKey() {
+        app.clearEntry()
+        app.screen = dataMenuScreen()
+        return
+    }
+    app.keyboard(event)
+    if event == connectKey() {
+        pinTyped(&app, dataConfirmScreen())
+    }
+}
+
+fn onDataConfirm(&app App, event i32) void {
+    if event == backKey() {
+        app.clearWord()
+        app.screen = dataPinScreen()
+        return
+    }
+    app.keyboard(event)
+    if event != connectKey() return
+    if !app.wordIs(repairWord()) {
+        app.say("Confirmation text does not match. Nothing was changed.")
+        return
+    }
+    const pin = app.pin.reveal()
+    const started = app.core.repairData(pin, app.word)
+    app.clearEntry()
+    if started {
+        app.toast = ""
+        app.screen = progressScreen()
+        return
+    }
+    app.say("The repair could not start. Nothing was changed.")
+    app.screen = dataMenuScreen()
+}
+
+fn chooseUnlock(&app App) void {
+    app.clearEntry()
+    app.toast = ""
+    app.blockReason = ""
+    refreshLock(&app)
+    if !app.lockRead {
+        app.blockReason = "The lock state could not be read, " +
+            "so unlocking is refused."
+        app.screen = unlockBlockedScreen()
+        return
+    }
+    if !app.lock.locked {
+        app.say("This device is already unlocked.")
+        return
+    }
+    if !app.lock.armed {
+        app.screen = unlockBlockedScreen()
+        return
+    }
+    app.screen = unlockWarnScreen()
+}
+
+fn chooseFromMenu(&app App) void {
+    const chosen = app.menuSelected
+    if chosen == 0 {
+        if !app.status.online {
+            goWifi(&app)
+            return
+        }
+        if app.core.post("/reinstall") {
+            app.screen = progressScreen()
+        }
+        return
+    }
+    if chosen == 1 {
+        if app.core.post("/repair") {
+            app.screen = progressScreen()
+            return
+        }
+        app.say("Nothing to repair to; a reinstall is needed.")
+        return
+    }
+    if chosen == 2 {
+        if app.core.post("/repair-loader") {
+            app.screen = progressScreen()
+            return
+        }
+        app.say("The boot loader repair could not start.")
+        return
+    }
+    chooseUnlock(&app)
+}
+
+fn onMenu(&app App, event i32) void {
+    if event == backKey() && app.data.isBroken() {
+        app.screen = dataMenuScreen()
+        return
+    }
+    if event == upKey() {
+        app.menuSelected = wrapped(app.menuSelected, 4, -1)
+    }
+    if event == downKey() {
+        app.menuSelected = wrapped(app.menuSelected, 4, 1)
+    }
+    if event == enterKey() {
+        chooseFromMenu(&app)
+    }
+}
+
+fn onPairing(&app App, event i32) void {
+    if event != backKey() return
+    // Leaving cancels the session whatever the bridge answers.
+    discard app.core.cancelPairing()
+    app.pairing = noPairing()
+    app.pairRead = false
+    app.pairNote = ""
+    app.screen = menuScreen()
+}
+
+fn onWifi(&app App, event i32) void {
+    var count = app.networks.count()
+    if count == 0 {
+        count = 1
+    }
+    if event == upKey() {
+        app.networkSelected = wrapped(app.networkSelected, count, -1)
+    }
+    if event == downKey() {
+        app.networkSelected = wrapped(app.networkSelected, count, 1)
+    }
+    if event == backKey() {
+        app.screen = menuScreen()
+    }
+    if event != enterKey() || app.networks.count() == 0 return
+    app.ssid = text.Copy(app.networks.name(app.networkSelected))
+    if app.networks.isSecure(app.networkSelected) {
+        app.password.clear()
+        app.screen = passwordScreen()
+        app.keyRow = 0
+        app.keyColumn = 0
+        return
+    }
+    // The menu shows whether the network came up.
+    discard app.core.connect(app.ssid, "")
+    app.screen = menuScreen()
+    app.say("Connecting...")
+}
+
+fn onPassword(&app App, event i32) void {
+    if event == backKey() {
+        app.screen = wifiScreen()
+    }
+    app.keyboard(event)
+    if event != connectKey() return
+    app.say("Connecting...")
+    const secret = app.password.reveal()
+    // The menu shows whether the network came up.
+    discard app.core.connect(app.ssid, secret)
+    app.screen = menuScreen()
+}
+
+fn onProgress(&app App, event i32) void {
+    if event != backKey() return
+    if app.status.state != failed() && app.status.state != done() return
+    if app.data.isBroken() {
+        refreshData(&app)
+    }
+    app.screen = app.home()
+}
+
+fn onUnlockWarn(&app App, event i32) void {
+    if event == backKey() {
+        const answer = app.core.disarmUnlock()
+        if answer.ok {
+            app.screen = menuScreen()
+        }
+        if !answer.ok && text.ByteLen(answer.message) > 0 {
+            app.say(answer.message)
+        }
+        if !answer.ok && text.ByteLen(answer.message) == 0 {
+            app.say("The unlock transaction could not be cancelled.")
+        }
+    }
+    if event == enterKey() {
+        app.clearWord()
+        app.resetKeyboard(false)
+        app.screen = unlockPinScreen()
+    }
+}
+
+fn onUnlockPin(&app App, event i32) void {
+    if event == backKey() {
+        app.pin.clear()
+        app.screen = unlockWarnScreen()
+        return
+    }
+    app.keyboard(event)
+    if event == connectKey() {
+        pinTyped(&app, unlockConfirmScreen())
+    }
+}
+
+fn onUnlockConfirm(&app App, event i32) void {
+    if event == backKey() {
+        app.clearWord()
+        app.screen = unlockPinScreen()
+        return
+    }
+    app.keyboard(event)
+    if event != connectKey() return
+    if !app.wordIs(unlockWord()) {
+        app.say("Confirmation text does not match. Bootloader not unlocked.")
+        return
+    }
+    refreshLock(&app)
+    if !app.lockRead || !app.lock.locked || !app.lock.armed {
+        app.clearEntry()
+        app.blockReason = "The lock state changed. Unlocking is refused."
+        app.screen = unlockBlockedScreen()
+        return
+    }
+    const pin = app.pin.reveal()
+    const answer = app.core.unlockBootloader(app.word, pin)
+    app.clearEntry()
+    if answer.ok {
+        app.toast = ""
+        app.screen = progressScreen()
+        return
+    }
+    if text.ByteLen(answer.message) > 0 {
+        app.say(answer.message)
+    }
+    if text.ByteLen(answer.message) == 0 {
+        app.say("The device refused the unlock request. Nothing was changed.")
+    }
+    app.screen = unlockPinScreen()
+}
+
+fn onDataScreens(&app App, event i32) void {
+    if app.screen == dataMenuScreen() {
+        onDataMenu(&app, event)
+        return
+    }
+    if app.screen == dataPinScreen() {
+        onDataPin(&app, event)
+        return
+    }
+    onDataConfirm(&app, event)
+}
+
+fn onUnlockScreens(&app App, event i32) void {
+    if app.screen == unlockWarnScreen() {
+        onUnlockWarn(&app, event)
+        return
+    }
+    if app.screen == unlockPinScreen() {
+        onUnlockPin(&app, event)
+        return
+    }
+    if app.screen == unlockConfirmScreen() {
+        onUnlockConfirm(&app, event)
+        return
+    }
+    if event == backKey() || event == enterKey() {
+        app.screen = menuScreen()
+    }
+}
+
+// Acts on one key on the screen being shown.
+fn handle(&app App, event i32) void {
+    const screen = app.screen
+    if screen >= dataMenuScreen() {
+        onDataScreens(&app, event)
+        return
+    }
+    if screen == menuScreen() {
+        onMenu(&app, event)
+        return
+    }
+    if screen == pairingScreen() {
+        onPairing(&app, event)
+        return
+    }
+    if screen == wifiScreen() {
+        onWifi(&app, event)
+        return
+    }
+    if screen == passwordScreen() {
+        onPassword(&app, event)
+        return
+    }
+    if screen == progressScreen() {
+        onProgress(&app, event)
+        return
+    }
+    onUnlockScreens(&app, event)
+}

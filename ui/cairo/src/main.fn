@@ -1,0 +1,238 @@
+package main
+
+import std.env
+import std.io
+import std.text
+
+fn variable(name String) String {
+    const read = env.Get(name) else {
+        return ""
+    }
+    match read {
+        Some(value): value
+        None: ""
+    }
+}
+
+fn switchedOn(name String) bool {
+    const value = variable(name)
+    text.ByteLen(value) > 0 && value != "0"
+}
+
+fn mockOptions() MockOptions {
+    MockOptions {
+        enabled = switchedOn("RECOVERY_MOCK")
+        armed = switchedOn("RECOVERY_MOCK_UNLOCK_ARMED")
+        sdbPending = switchedOn("RECOVERY_MOCK_SDB_PENDING")
+        data = variable("RECOVERY_MOCK_DATA")
+        reason = variable("RECOVERY_MOCK_REASON")
+    }
+}
+
+fn shot(&app App, directory String, name String) void {
+    const path = directory + "/" + name + ".png"
+    if !savePicture(app, path) {
+        complain("could not write " + path)
+    }
+}
+
+fn complain(line String) void {
+    // Standard error carries only diagnostics.
+    discard io.WriteStderrText("sinty-recovery-ui: " + line + "\n")
+}
+
+fn previewUnlock(&app App, directory String) void {
+    app.word = unlockWord()
+    app.pin.clear()
+    app.pin.push(49)
+    app.pin.push(50)
+    app.pin.push(51)
+    app.pin.push(52)
+    refreshLock(&app)
+    app.blockReason = "Unlocking is not allowed on this device."
+    app.screen = menuScreen()
+    shot(&app, directory, "rc-1-menu")
+    app.screen = wifiScreen()
+    shot(&app, directory, "rc-2-wifi")
+    app.screen = passwordScreen()
+    shot(&app, directory, "rc-3-password")
+    app.screen = progressScreen()
+    shot(&app, directory, "rc-4-progress")
+    app.screen = unlockWarnScreen()
+    shot(&app, directory, "rc-5-unlock-warn")
+    app.screen = unlockPinScreen()
+    shot(&app, directory, "rc-6-unlock-pin")
+    app.screen = unlockConfirmScreen()
+    shot(&app, directory, "rc-7-unlock-confirm")
+    app.screen = unlockBlockedScreen()
+    shot(&app, directory, "rc-8-unlock-blocked")
+}
+
+fn previewPairing(&app App, directory String) void {
+    app.screen = pairingScreen()
+    app.pairRead = true
+    app.pairing = noPairing()
+    app.pairing.active = true
+    app.pairing.expiresIn = 96
+    app.pairing.code = "706816"
+    shot(&app, directory, "rc-8-sdb-code-waiting")
+    app.pairing.fingerprint = "9F4C 1AB2 07E5 D386 0BC7 4F21 A9E0 D5C8"
+    app.pairing.label = "workstation"
+    app.pairing.attempts = 1
+    shot(&app, directory, "rc-9-sdb-code-key-presented")
+    app.pairing = noPairing()
+    shot(&app, directory, "rc-10-sdb-no-code")
+    app.pairing.lockedFor = 42
+    app.pairing.attempts = 5
+    shot(&app, directory, "rc-11-sdb-locked")
+    app.pairRead = false
+    app.pairing = noPairing()
+    app.pairNote = "The pairing state could not be read, so no code is shown."
+    shot(&app, directory, "rc-12-sdb-unreadable")
+}
+
+fn previewData(&app App, directory String) void {
+    app.pairNote = ""
+    app.toast = ""
+    app.data.broken = "/dev/nvme0n1p2"
+    app.data.pin = true
+    app.dataSelected = 0
+    app.screen = dataMenuScreen()
+    app.status.state = working()
+    app.status.message = "Checking the data partition..."
+    shot(&app, directory, "rc-13-data-checking")
+    app.status.state = idle()
+    shot(&app, directory, "rc-14-data-unchecked")
+    app.data.verdict = "accounting"
+    shot(&app, directory, "rc-15-data-accounting")
+    app.data.verdict = "needs-user"
+    shot(&app, directory, "rc-16-data-risky")
+    app.data.pin = false
+    shot(&app, directory, "rc-17-data-risky-nopin")
+    app.data.verdict = "unrepairable"
+    shot(&app, directory, "rc-22-data-unrepairable")
+    app.data.verdict = "needs-user"
+    app.data.pin = true
+    app.pin.clear()
+    app.pin.push(49)
+    app.pin.push(50)
+    app.pin.push(51)
+    app.pin.push(52)
+    app.pin.push(53)
+    app.pin.push(54)
+    app.screen = dataPinScreen()
+    shot(&app, directory, "rc-18-data-pin")
+    app.word = repairWord()
+    app.screen = dataConfirmScreen()
+    shot(&app, directory, "rc-19-data-confirm")
+    app.data.fixed = true
+    app.data.verdict = "clean"
+    app.screen = dataMenuScreen()
+    app.dataSelected = 3
+    app.say("Sinty OS will start at the next boot. Press F12 to restart.")
+    shot(&app, directory, "rc-20-data-fixed")
+    app.toast = ""
+    app.status.online = false
+    app.menuSelected = 0
+    app.screen = menuScreen()
+    app.status.reason = "the system kernel has an invalid signature"
+    shot(&app, directory, "rc-21-menu-reason")
+}
+
+// Draws every screen into PNG files in a directory, for review without a
+// display.
+fn preview(&app App, directory String) void {
+    app.status.current = "slotA@a1b2c3"
+    app.status.online = true
+    app.networks = app.core.scan()
+    if app.networks.count() > 0 {
+        app.ssid = app.networks.name(0)
+    }
+    app.password.clear()
+    var index = 0
+    while index < 8 {
+        app.password.push(42)
+        index += 1
+    }
+    app.keyRow = 1
+    app.keyColumn = 3
+    app.status.state = working()
+    app.status.progress = 46
+    app.status.message = "Verifying signature..."
+    previewUnlock(&app, directory)
+    previewPairing(&app, directory)
+    previewData(&app, directory)
+}
+
+fn start(&app App) void {
+    refreshStatus(&app)
+    refreshLock(&app)
+    refreshData(&app)
+    if !app.data.isBroken() return
+    app.screen = dataMenuScreen()
+    if text.ByteLen(app.data.verdict) == 0 {
+        // A check that does not start leaves the menu offering it again.
+        discard app.core.checkData()
+    }
+}
+
+fn refreshShown(&app App) void {
+    refreshStatus(&app)
+    if app.screen == menuScreen() {
+        refreshLock(&app)
+    }
+    if app.screen == pairingScreen() {
+        refreshPairing(&app)
+    }
+    if app.screen == dataMenuScreen() {
+        refreshData(&app)
+    }
+}
+
+fn run(&app App) i32 {
+    const input = openInput()
+    const opened = openDisplay()
+    var display = Display { handle = input.handle }
+    match opened {
+        Some(found): {
+            display = found
+        }
+        None: {
+            complain("no DRM output (RECOVERY_PNG=<directory> for a preview)")
+            return 0
+        }
+    }
+    app.width = display.width()
+    app.height = display.height()
+    start(&app)
+    var back i32 = 0
+    var frame i32 = 0
+    while true {
+        var milliseconds = 400
+        if app.screen == progressScreen() {
+            milliseconds = 120
+        }
+        const event = pollKeys(&app, input, milliseconds)
+        if event == quitKey() break
+        if event != noKey() {
+            handle(&app, event)
+        }
+        frame = (frame + 1) % 3
+        if frame == 0 {
+            refreshShown(&app)
+        }
+        display.show(app, back)
+        back = 1 - back
+    }
+    0
+}
+
+fn main() i32 {
+    var app = newApp(newCore("/run/atom-recovery.sock", mockOptions()))
+    const directory = variable("RECOVERY_PNG")
+    if text.ByteLen(directory) > 0 {
+        preview(&app, directory)
+        return 0
+    }
+    run(&app)
+}

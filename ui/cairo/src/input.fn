@@ -1,0 +1,198 @@
+package main
+
+import std.text
+import texts
+
+extern c fn inputOpenNative() *void as recovery_input_open
+
+extern c fn inputWaitNative(
+    input *void,
+    milliseconds i32
+) i32 as recovery_input_wait
+
+extern c fn inputCountNative(input *void) i32 as recovery_input_count
+
+extern c fn inputReadyNative(
+    input *void,
+    index i32
+) bool as recovery_input_ready
+
+extern c fn inputReadNative(
+    input *void,
+    index i32,
+    &kind i32,
+    &code i32,
+    &value i32
+) bool as recovery_input_read
+
+fn noKey() i32 {
+    0
+}
+
+fn upKey() i32 {
+    1
+}
+
+fn downKey() i32 {
+    2
+}
+
+fn leftKey() i32 {
+    3
+}
+
+fn rightKey() i32 {
+    4
+}
+
+fn enterKey() i32 {
+    5
+}
+
+fn backKey() i32 {
+    6
+}
+
+fn characterKey() i32 {
+    7
+}
+
+fn deleteKey() i32 {
+    8
+}
+
+fn connectKey() i32 {
+    9
+}
+
+fn shiftKey() i32 {
+    10
+}
+
+fn quitKey() i32 {
+    11
+}
+
+fn arrowEvent(code i32) i32 {
+    if code == 103 return upKey()
+    if code == 108 return downKey()
+    if code == 105 return leftKey()
+    if code == 106 return rightKey()
+    noKey()
+}
+
+// Returns what a key of the kernel's key codes means here, or nothing.
+fn keyEvent(code i32) i32 {
+    if code == 28 || code == 96 return enterKey()
+    if code == 1 return backKey()
+    if code == 14 return deleteKey()
+    if code == 60 return connectKey()
+    if code == 15 return shiftKey()
+    if code == 88 return quitKey()
+    arrowEvent(code)
+}
+
+// Returns the character a key types on a US layout, or zero; the tables
+// are indexed by key code from KEY_1 to KEY_SLASH.
+fn keyCharacter(code i32, shifted bool) u64 {
+    if code == 57 return 32
+    if code < 2 || code > 53 return 0
+    const lower = "\0\0" + "1234567890-=" + "\0\0" + "qwertyuiop[]" + "\0\0" +
+        "asdfghjkl;'`" + "\0\\" + "zxcvbnm,./"
+    const upper = "\0\0" + "!@#$%^&*()_+" + "\0\0" + "QWERTYUIOP{}" + "\0\0" +
+        "ASDFGHJKL:\"~" + "\0|" + "ZXCVBNM<>?"
+    const index = u64.From(code) else {
+        return 0
+    }
+    if index >= text.ByteLen(lower) return 0
+    if shifted return texts.ByteAt(upper, index)
+    texts.ByteAt(lower, index)
+}
+
+// Reads one device until an event means something; Shift is followed on
+// the way.
+fn readDevice(&app App, input Input, index i32) i32 {
+    var kind i32 = 0
+    var code i32 = 0
+    var value i32 = 0
+    while input.read(index, &kind, &code, &value) {
+        if kind != 1 continue
+        if code == 42 || code == 54 {
+            app.shiftHeld = value != 0
+            continue
+        }
+        if value != 1 && value != 2 continue
+        const event = keyEvent(code)
+        if event != noKey() return event
+        const typed = keyCharacter(code, app.shiftHeld)
+        if typed != 0 {
+            app.typed = typed
+            return characterKey()
+        }
+    }
+    noKey()
+}
+
+// Waits up to `milliseconds` milliseconds and returns the first key that means
+// something, or nothing.
+fn pollKeys(&app App, input Input, milliseconds i32) i32 {
+    if input.wait(milliseconds) <= 0 return noKey()
+    const count = input.count()
+    var index i32 = 0
+    while index < count {
+        if input.ready(index) {
+            const event = readDevice(&app, input, index)
+            if event != noKey() return event
+        }
+        index += 1
+    }
+    noKey()
+}
+
+// The keyboards and other event devices open for reading.
+struct Input {
+    handle *void
+
+    fn wait(self, milliseconds i32) i32 {
+        var ready i32 = 0
+        // SAFETY: the handle comes from openInput and is never freed.
+        unsafe {
+            ready = inputWaitNative(self.handle, milliseconds)
+        }
+        ready
+    }
+
+    fn count(self) i32 {
+        var devices i32 = 0
+        // SAFETY: the handle comes from openInput and is never freed.
+        unsafe {
+            devices = inputCountNative(self.handle)
+        }
+        devices
+    }
+
+    fn ready(self, index i32) bool {
+        var found = false
+        // SAFETY: the handle is live and `index` is below its device count.
+        unsafe {
+            found = inputReadyNative(self.handle, index)
+        }
+        found
+    }
+
+    fn read(self, index i32, &kind i32, &code i32, &value i32) bool {
+        var found = false
+        // SAFETY: the handle is live and `index` is below its device count.
+        unsafe {
+            found = inputReadNative(self.handle, index, &kind, &code, &value)
+        }
+        found
+    }
+}
+
+fn openInput() Input {
+    // SAFETY: opening takes no pointer and returns a handle or null.
+    unsafe {
+        return Input { handle = inputOpenNative() }
+    }
+}

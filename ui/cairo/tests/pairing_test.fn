@@ -1,0 +1,183 @@
+package main
+
+test "debug bridge: with no host asking a code is open without a fingerprint" {
+    var app = mocked(false, false, "")
+    goPairing(&app)
+    expect(app.screen == pairingScreen())
+    expect(app.pairRead)
+    expect(app.pairShowsCode())
+    expect(!app.pairing.hasRequest())
+    expect(app.core.pairBegins == 1)
+}
+
+test "debug bridge: a presented key shows its fingerprint alongside the code" {
+    var app = mocked(false, true, "")
+    goPairing(&app)
+    expect(app.screen == pairingScreen())
+    expect(app.pairShowsCode())
+    expect(app.pairing.hasRequest())
+    expect(app.pairing.expiresIn > 0)
+}
+
+test "debug bridge: a lockout shows no code" {
+    var app = mocked(false, true, "")
+    goPairing(&app)
+    app.pairing.lockedFor = 30
+    expect(!app.pairShowsCode())
+}
+
+test "debug bridge: an expired code is not shown" {
+    var app = mocked(false, true, "")
+    goPairing(&app)
+    app.pairing.active = false
+    app.pairing.code = ""
+    expect(!app.pairShowsCode())
+}
+
+test "debug bridge: esc cancels pairing and returns to the menu" {
+    var app = mocked(false, true, "")
+    goPairing(&app)
+    expect(app.screen == pairingScreen())
+    handle(&app, backKey())
+    expect(app.screen == menuScreen())
+    expect(app.core.pairCancels == 1)
+    expect(!app.pairShowsCode())
+    expect(app.pairing.code == "")
+}
+
+test "debug bridge: unreadable pairing state shows no code" {
+    var app = withoutAgent()
+    goPairing(&app)
+    expect(app.screen == pairingScreen())
+    expect(!app.pairRead)
+    expect(!app.pairShowsCode())
+    expect(app.pairing.code == "")
+    expect(app.pairNote != "")
+}
+
+test "debug bridge: a session never survives leaving the screen" {
+    var app = mocked(false, true, "")
+    goPairing(&app)
+    expect(app.pairShowsCode())
+    handle(&app, backKey())
+    goPairing(&app)
+    expect(app.screen == pairingScreen())
+    expect(app.core.pairBegins == 2)
+}
+
+fn parsed(body String) Pairing {
+    match parsePairing(body, now()) {
+        Some(pairing): pairing
+        None: {
+            var refused = noPairing()
+            refused.attempts = -1
+            refused
+        }
+    }
+}
+
+test "expiry is derived from the absolute timestamp the daemon returns" {
+    const open = parsed(
+        "{\"active\":true,\"code\":\"706816\"," +
+        "\"expires_at\":\"2099-01-02T03:04:05Z\",\"attempts\":0}"
+    )
+    expect(open.attempts == 0)
+    expect(open.active)
+    expect(open.expiresIn > 0)
+    expect(open.code == "706816")
+    const stale = parsed(
+        "{\"active\":true,\"code\":\"706816\"," +
+        "\"expires_at\":\"2000-01-02T03:04:05Z\",\"attempts\":0}"
+    )
+    expect(stale.attempts == 0)
+    expect(!stale.active)
+    expect(stale.code == "")
+    const broken = parsed(
+        "{\"active\":true,\"code\":\"706816\"," +
+        "\"expires_at\":\"not-a-time\",\"attempts\":0}"
+    )
+    expect(broken.attempts == -1)
+    expect(broken.code == "")
+    const truncated = parsed(
+        "{\"active\":true,\"code\":\"706816\",\"attempts\":0}"
+    )
+    expect(truncated.attempts == -1)
+    expect(truncated.code == "")
+}
+
+test "bodies captured from the running daemon parse as the screen expects" {
+    const idle = parsed(
+        "{\"active\":false,\"attempts\":0,\"code\":\"\"," +
+        "\"expires_at\":\"0001-01-01T00:00:00Z\"," +
+        "\"locked_until\":\"0001-01-01T00:00:00Z\"," +
+        "\"pending_fingerprint\":\"\",\"pending_fingerprint_display\":\"\"," +
+        "\"pending_label\":\"\"}"
+    )
+    expect(idle.attempts == 0)
+    expect(!idle.active)
+    expect(!idle.locked())
+    expect(!idle.hasRequest())
+    expect(idle.code == "")
+    const started = parsed(
+        "{\"active\":true,\"attempts\":0,\"code\":\"176809\"," +
+        "\"expires_at\":\"2026-07-20T15:26:30.824903423+02:00\"," +
+        "\"locked_until\":\"0001-01-01T00:00:00Z\"," +
+        "\"pending_fingerprint\":\"\",\"pending_fingerprint_display\":\"\"," +
+        "\"pending_label\":\"\"}"
+    )
+    expect(started.attempts == 0)
+    expect(!started.locked())
+    expect(started.active == (started.expiresIn > 0))
+    if !started.active {
+        expect(started.code == "")
+    }
+    const asking = parsed(
+        "{\"active\":true,\"attempts\":1,\"code\":\"176809\"," +
+        "\"expires_at\":\"2099-07-20T15:26:30.824903423+02:00\"," +
+        "\"locked_until\":\"0001-01-01T00:00:00Z\"," +
+        "\"pending_fingerprint\":\"9f4c1ab2\"," +
+        "\"pending_fingerprint_display\":\"9F4C 1AB2\"," +
+        "\"pending_label\":\"workstation\"}"
+    )
+    expect(asking.active)
+    expect(asking.hasRequest())
+    expect(asking.fingerprint == "9F4C 1AB2")
+    expect(asking.label == "workstation")
+    expect(asking.attempts == 1)
+}
+
+fn timeIs(value String, expected i64) bool {
+    match parseTime(value) {
+        Some(seconds): seconds == expected
+        None: false
+    }
+}
+
+fn refusedTime(value String) bool {
+    match parseTime(value) {
+        Some(_): false
+        None: true
+    }
+}
+
+test "times with offsets and fractions read as the same instant" {
+    expect(timeIs("1970-01-01T00:00:00Z", 0))
+    expect(timeIs("1970-01-01T01:00:00+01:00", 0))
+    expect(timeIs("1969-12-31T23:00:00.5-01:00", 0))
+    expect(timeIs("2000-02-29T12:00:00Z", 951825600))
+    expect(refusedTime("2000-13-01T00:00:00Z"))
+    expect(refusedTime("2000-01-01T00:00:00"))
+}
+
+test "flat answers read as the agent writes them" {
+    const body = "{\"ssid\":\"a\\\"b\",\"signal\":-61," +
+        "\"secure\":true,\"x\":\"1-2\"}"
+    expect(stringField(body, "ssid", 63) == "a\"b")
+    expect(stringField(body, "ssid", 1) == "a")
+    expect(intField(body, "signal", -90) == -61)
+    expect(intField(body, "x", 7) == 7)
+    expect(intField(body, "missing", 7) == 7)
+    expect(boolField(body, "secure", false))
+    expect(!boolField(body, "signal", false))
+    expect(stringField("{\"n\":\"café\"}", "n", 4) == "caf")
+}

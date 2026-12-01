@@ -1,0 +1,185 @@
+package main
+
+import std.text
+import texts
+
+fn absentSocket() String {
+    "/nonexistent/atom-recovery.sock"
+}
+
+fn mocked(armed bool, sdbPending bool, data String) App {
+    newApp(newCore(absentSocket(), MockOptions {
+        enabled = true
+        armed = armed
+        sdbPending = sdbPending
+        data = text.Copy(data)
+        reason = ""
+    }))
+}
+
+fn unlocking(armed bool) App {
+    var app = mocked(armed, false, "")
+    app.menuSelected = 3
+    app
+}
+
+fn withoutAgent() App {
+    var app = newApp(newCore(absentSocket(), MockOptions {
+        enabled = false
+        armed = false
+        sdbPending = false
+        data = ""
+        reason = ""
+    }))
+    app.menuSelected = 3
+    app
+}
+
+fn typeText(&app App, value String) void {
+    var index u64 = 0
+    while index < text.ByteLen(value) {
+        app.typed = texts.ByteAt(value, index)
+        handle(&app, characterKey())
+        index += 1
+    }
+}
+
+fn reachConfirm(&app App) void {
+    handle(&app, enterKey())
+    handle(&app, enterKey())
+    typeText(&app, "1234")
+    handle(&app, connectKey())
+}
+
+test "not armed: unlock from menu is refused and never reaches confirm" {
+    var app = unlocking(false)
+    handle(&app, enterKey())
+    expect(app.screen == unlockBlockedScreen())
+    expect(app.core.unlockCalls == 0)
+    handle(&app, backKey())
+    expect(app.screen == menuScreen())
+}
+
+test "lock state unreadable: unlock from menu is refused" {
+    var app = withoutAgent()
+    handle(&app, enterKey())
+    expect(app.screen == unlockBlockedScreen())
+    expect(!app.lockRead)
+    expect(!app.lock.armed)
+    expect(app.core.unlockCalls == 0)
+}
+
+test "armed and locked: menu reaches warning, PIN, then confirmation" {
+    var app = unlocking(true)
+    handle(&app, enterKey())
+    expect(app.screen == unlockWarnScreen())
+    handle(&app, enterKey())
+    expect(app.screen == unlockPinScreen())
+    typeText(&app, "1234")
+    app.say("Incorrect PIN. Nothing was changed.")
+    handle(&app, connectKey())
+    expect(app.screen == unlockConfirmScreen())
+    expect(app.toast == "")
+    expect(app.core.unlockCalls == 0)
+}
+
+test "esc from warning returns to menu" {
+    var app = unlocking(true)
+    handle(&app, enterKey())
+    expect(app.screen == unlockWarnScreen())
+    handle(&app, backKey())
+    expect(app.screen == menuScreen())
+    expect(app.core.disarmCalls == 1)
+}
+
+test "esc from PIN returns to warning and clears the PIN" {
+    var app = unlocking(true)
+    handle(&app, enterKey())
+    handle(&app, enterKey())
+    typeText(&app, "1234")
+    expect(app.pin.reveal() == "1234")
+    handle(&app, backKey())
+    expect(app.screen == unlockWarnScreen())
+    expect(app.pin.length() == 0)
+    expect(app.pin.reveal() == "")
+}
+
+test "esc from confirm returns to PIN and clears the typed word" {
+    var app = unlocking(true)
+    reachConfirm(&app)
+    typeText(&app, "UNLOCK")
+    handle(&app, backKey())
+    expect(app.screen == unlockPinScreen())
+    expect(app.word == "")
+}
+
+test "wrong confirmation text: F2 does not reach the agent" {
+    var app = unlocking(true)
+    reachConfirm(&app)
+    typeText(&app, "unlock")
+    handle(&app, connectKey())
+    expect(app.screen == unlockConfirmScreen())
+    expect(app.core.unlockCalls == 0)
+    typeText(&app, "X")
+    handle(&app, connectKey())
+    expect(app.screen == unlockConfirmScreen())
+    expect(app.core.unlockCalls == 0)
+}
+
+test "revoked mid flow: F2 diverts to blocked and does not reach the agent" {
+    var app = unlocking(true)
+    reachConfirm(&app)
+    typeText(&app, "UNLOCK")
+    expect(app.screen == unlockConfirmScreen())
+    app.core.armed = false
+    handle(&app, connectKey())
+    expect(app.screen == unlockBlockedScreen())
+    expect(app.core.unlockCalls == 0)
+    expect(app.word == "")
+    expect(app.pin.length() == 0)
+}
+
+test "exact confirmation text: F2 reaches the agent" {
+    var app = unlocking(true)
+    reachConfirm(&app)
+    typeText(&app, "UNLOCK")
+    app.say("Incorrect PIN. Nothing was changed.")
+    handle(&app, connectKey())
+    expect(app.core.unlockCalls == 1)
+    expect(app.screen == progressScreen())
+    expect(app.toast == "")
+    expect(app.pin.length() == 0)
+}
+
+test "already unlocked: menu does not offer unlock" {
+    var app = unlocking(true)
+    app.core.locked = false
+    handle(&app, enterKey())
+    expect(app.screen == menuScreen())
+    expect(!app.lock.locked)
+    expect(app.core.unlockCalls == 0)
+}
+
+test "a typed character goes to the field of the screen shown" {
+    var app = unlocking(true)
+    reachConfirm(&app)
+    typeText(&app, "UNLOCK")
+    expect(app.word == "UNLOCK")
+    expect(app.pin.reveal() == "1234")
+    expect(app.password.length() == 0)
+}
+
+test "the on-screen keyboard wraps and types shifted letters" {
+    var app = unlocking(true)
+    handle(&app, enterKey())
+    handle(&app, enterKey())
+    handle(&app, upKey())
+    expect(app.keyRow == 3)
+    handle(&app, leftKey())
+    expect(app.keyColumn == 6)
+    handle(&app, shiftKey())
+    handle(&app, enterKey())
+    expect(app.pin.reveal() == "M")
+    handle(&app, deleteKey())
+    expect(app.pin.length() == 0)
+}

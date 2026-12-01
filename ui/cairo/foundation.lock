@@ -1,0 +1,9 @@
+format foundation.lock/v1
+root sinty.recoveryui 1.0.0
+target linux
+foreign c recoveryui-native 1.0.0 path native abi c/v1 sha256:f977637bdbcfca38faed9a922bc46e8597722df820b3645dc4de157861b45e85
+package linux 0.1.47 sha256:fbf467601626a819371e03d23f59be8d6836ff32996c0eed88f699c1cb352395 registry foundation
+package texts 0.1.10 sha256:97d0feefaf134bf1433d5f47a35e7d445bd59e39d1b589bfd3e10bf91e3e88d3 registry foundation
+edge linux texts
+edge sinty.recoveryui linux
+edge sinty.recoveryui texts

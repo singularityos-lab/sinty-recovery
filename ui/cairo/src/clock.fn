@@ -1,0 +1,144 @@
+package main
+
+import std.parse
+import std.text
+import texts
+
+fn daysFromCivil(year i64, month i64, day i64) i64 {
+    var shifted = year
+    if month <= 2 {
+        shifted -= 1
+    }
+    const era = shifted / 400
+    const yearOfEra = shifted - era * 400
+    const marchMonth = (month + 9) % 12
+    const dayOfYear = (marchMonth * 153 + 2) / 5 + day - 1
+    const dayOfEra = yearOfEra * 365 + yearOfEra / 4 - yearOfEra / 100 +
+        dayOfYear
+    era * 146097 + dayOfEra - 719468
+}
+
+fn number(value String, at u64, size u64) Option<i64> {
+    if at + size > text.ByteLen(value) return .None
+    const parsed = parse.I64(texts.Slice(value, at, at + size)) else {
+        return .None
+    }
+    .Some(parsed)
+}
+
+fn digitsAt(value String, at u64, size u64, &out i64) bool {
+    const read = number(value, at, size)
+    match read {
+        None: false
+        Some(found): {
+            out = found
+            true
+        }
+    }
+}
+
+fn separatorsAt(value String) bool {
+    const t = texts.ByteAt(value, 10)
+    texts.ByteAt(value, 4) == 45 && texts.ByteAt(value, 7) == 45 &&
+        (t == 84 || t == 116) && texts.ByteAt(value, 13) == 58 &&
+        texts.ByteAt(value, 16) == 58
+}
+
+// Reads the offset that ends an RFC 3339 time at `at`, in seconds east of
+// UTC.
+fn zoneAt(value String, at u64) Option<i64> {
+    const size = text.ByteLen(value)
+    if at >= size return .None
+    const sign = texts.ByteAt(value, at)
+    if sign == 90 || sign == 122 return .Some(0)
+    if sign != 43 && sign != 45 return .None
+    var hours i64 = 0
+    var minutes i64 = 0
+    if !digitsAt(value, at + 1, 2, &hours) return .None
+    if at + 3 >= size || texts.ByteAt(value, at + 3) != 58 return .None
+    if !digitsAt(value, at + 4, 2, &minutes) return .None
+    const offset = hours * 3600 + minutes * 60
+    if sign == 45 return .Some(0 - offset)
+    .Some(offset)
+}
+
+// The date and time of an RFC 3339 time, before its zone.
+struct civil {
+    year i64
+    month i64
+    day i64
+    hour i64
+    minute i64
+    second i64
+}
+
+fn civilDate(value String, &out civil) bool {
+    digitsAt(value, 0, 4, &out.year) && digitsAt(value, 5, 2, &out.month) &&
+        digitsAt(value, 8, 2, &out.day)
+}
+
+fn civilTime(value String, &out civil) bool {
+    digitsAt(value, 11, 2, &out.hour) && digitsAt(value, 14, 2, &out.minute) &&
+        digitsAt(value, 17, 2, &out.second)
+}
+
+fn inRange(read civil) bool {
+    read.month >= 1 && read.month <= 12 && read.day >= 1 && read.day <= 31 &&
+        read.hour <= 23 && read.minute <= 59 && read.second <= 60
+}
+
+// Returns where the zone starts, after the seconds and their fraction.
+fn zoneStart(value String) u64 {
+    var at u64 = 19
+    if texts.ByteAt(value, at) != 46 return at
+    at += 1
+    while texts.ByteAt(value, at) >= 48 && texts.ByteAt(value, at) <= 57 {
+        at += 1
+    }
+    at
+}
+
+// Reads an RFC 3339 time into seconds since the Unix epoch.
+fn parseTime(value String) Option<i64> {
+    if text.ByteLen(value) < 20 || !separatorsAt(value) return .None
+    var read = civil {
+        year = 0
+        month = 0
+        day = 0
+        hour = 0
+        minute = 0
+        second = 0
+    }
+    if !civilDate(value, &read) || !civilTime(value, &read) return .None
+    if !inRange(read) return .None
+    match zoneAt(value, zoneStart(value)) {
+        None: .None
+        Some(offset): {
+            const days = daysFromCivil(read.year, read.month, read.day)
+            .Some(
+                days * 86400 + read.hour * 3600 + read.minute * 60 +
+                read.second - offset
+            )
+        }
+    }
+}
+
+// Reads a time field and tells how many seconds are left until it, zero
+// when it has passed.
+fn secondsUntil(body String, key String, now i64) Option<i32> {
+    const written = stringField(body, key, 63)
+    if text.ByteLen(written) == 0 return .None
+    const parsed = parseTime(written)
+    match parsed {
+        None: .None
+        Some(at): {
+            const left = at - now
+            if left <= 0 return .Some(0)
+            if left > 2147483647 return .Some(2147483647)
+            const narrowed = i32.From(left) else {
+                return .Some(2147483647)
+            }
+            .Some(narrowed)
+        }
+    }
+}

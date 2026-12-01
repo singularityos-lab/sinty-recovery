@@ -20,13 +20,15 @@ one, with no desktop and no ethernet.
 
 ```sh
 git submodule update --init deps/sinty-initramfs
-make build            # ./atom-recovery and ./sinty-pind
+make build            # ./atom-recovery, ./sinty-pind and ./sinty-recovery-ui
 make test
 make check            # format and lint
 ```
 
 Written in [Foundation](https://lang.foundation). Requires the Foundation SDK
-1.0.0, Foundation Build and the OpenSSL development files. The boot and
+1.0.0, Foundation Build and the OpenSSL development files; the Cairo UI also
+needs the singularity-loginui library and the Cairo and Pango development
+files. The boot and
 deployment logic is the `bootkit` package of
 [sinty-initramfs](https://github.com/singularityos-lab/sinty-initramfs), a
 submodule under `deps/`; the `download` and `linux` packages come from the

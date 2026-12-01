@@ -1,0 +1,161 @@
+package main
+
+import std.format
+import std.parse
+import std.text
+import texts
+
+fn idle() i32 {
+    0
+}
+
+fn working() i32 {
+    2
+}
+
+fn done() i32 {
+    3
+}
+
+fn failed() i32 {
+    4
+}
+
+// What the agent reports about itself and the job it runs.
+struct Status {
+    online bool
+    current String
+    rollback String
+    state i32
+    progress i32
+    message String
+    reason String
+}
+
+fn emptyStatus() Status {
+    Status {
+        online = false
+        current = ""
+        rollback = ""
+        state = idle()
+        progress = -1
+        message = ""
+        reason = ""
+    }
+}
+
+// The networks of a scan, in the order the agent gave them.
+struct Networks {
+    names texts.List
+    signals texts.List
+    secure texts.List
+
+    fn count(self) i32 {
+        self.names.Len()
+    }
+
+    fn name(self, index i32) String {
+        self.names.At(index)
+    }
+
+    fn signal(self, index i32) i32 {
+        const value = parse.I32(self.signals.At(index)) else {
+            return -90
+        }
+        value
+    }
+
+    fn isSecure(self, index i32) bool {
+        self.secure.At(index) == "1"
+    }
+
+    fn add(&self, name String, signal i32, secure bool) void {
+        self.names.Append(text.Copy(name))
+        self.signals.Append(format.I32(signal))
+        if secure {
+            self.secure.Append("1")
+            return
+        }
+        self.secure.Append("0")
+    }
+}
+
+fn noNetworks() Networks {
+    Networks {
+        names = texts.NewList()
+        signals = texts.NewList()
+        secure = texts.NewList()
+    }
+}
+
+// Whether the bootloader is locked and whether the owner allowed an
+// unlock from the running system.
+struct LockState {
+    locked bool
+    armed bool
+    count i32
+}
+
+fn unknownLock() LockState {
+    LockState { locked = true armed = false count = 0 }
+}
+
+// The debug bridge pairing session as recovery shows it.
+struct Pairing {
+    active bool
+    code String
+    expiresIn i32
+    fingerprint String
+    label String
+    attempts i32
+    lockedFor i32
+
+    fn hasRequest(self) bool {
+        text.ByteLen(self.fingerprint) > 0
+    }
+
+    fn locked(self) bool {
+        self.lockedFor > 0
+    }
+}
+
+fn noPairing() Pairing {
+    Pairing {
+        active = false
+        code = ""
+        expiresIn = 0
+        fingerprint = ""
+        label = ""
+        attempts = 0
+        lockedFor = 0
+    }
+}
+
+// The data partition when the system could not open it.
+struct DataState {
+    broken String
+    verdict String
+    fixed bool
+    pin bool
+
+    fn isBroken(self) bool {
+        text.ByteLen(self.broken) > 0
+    }
+
+    fn is(self, verdict String) bool {
+        self.verdict == verdict
+    }
+
+    fn copied(self) DataState {
+        DataState {
+            broken = text.Copy(self.broken)
+            verdict = text.Copy(self.verdict)
+            fixed = self.fixed
+            pin = self.pin
+        }
+    }
+}
+
+fn healthyData() DataState {
+    DataState { broken = "" verdict = "" fixed = false pin = false }
+}

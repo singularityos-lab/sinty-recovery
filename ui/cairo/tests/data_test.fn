@@ -1,0 +1,110 @@
+package main
+
+import std.text
+
+fn dataCase(kind String) App {
+    var app = mocked(false, false, kind)
+    refreshData(&app)
+    app.screen = app.home()
+    app
+}
+
+fn settle(&app App) void {
+    refreshStatus(&app)
+    while app.status.state == working() {
+        refreshStatus(&app)
+    }
+    refreshData(&app)
+}
+
+fn checked(kind String) App {
+    var app = dataCase(kind)
+    expect(app.core.checkData())
+    settle(&app)
+    app
+}
+
+test "data: a broken data partition opens the data menu" {
+    const broken = dataCase("needs-user")
+    expect(broken.screen == dataMenuScreen())
+    const healthy = dataCase("")
+    expect(healthy.screen == menuScreen())
+}
+
+test "data: repair before any check runs the check, not the repair" {
+    var app = dataCase("needs-user")
+    handle(&app, enterKey())
+    expect(app.screen == dataMenuScreen())
+    expect(app.core.dataRepairs == 0)
+    settle(&app)
+    expect(app.data.is("needs-user"))
+}
+
+test "data: accounting damage is repaired without PIN" {
+    var app = checked("accounting")
+    handle(&app, enterKey())
+    expect(app.screen == progressScreen())
+    expect(app.core.dataRepairs == 1)
+    settle(&app)
+    handle(&app, backKey())
+    expect(app.screen == dataMenuScreen())
+    expect(app.data.fixed)
+}
+
+test "data: an unrepairable partition never calls the repair" {
+    var app = checked("unrepairable")
+    expect(app.data.is("unrepairable"))
+    expect(app.dataSelected == 2)
+    app.dataSelected = 0
+    handle(&app, enterKey())
+    expect(app.screen == dataMenuScreen())
+    expect(app.core.dataRepairs == 0)
+}
+
+test "data: risky damage needs PIN then REPAIR before the agent is called" {
+    var app = checked("needs-user")
+    handle(&app, enterKey())
+    expect(app.screen == dataPinScreen())
+    handle(&app, connectKey())
+    expect(app.screen == dataPinScreen())
+    typeText(&app, "246810")
+    handle(&app, connectKey())
+    expect(app.screen == dataConfirmScreen())
+    typeText(&app, "REPAI")
+    handle(&app, connectKey())
+    expect(app.screen == dataConfirmScreen())
+    expect(app.core.dataRepairs == 0)
+    typeText(&app, "R")
+    handle(&app, connectKey())
+    expect(app.screen == progressScreen())
+    expect(app.core.dataRepairs == 1)
+    expect(app.pin.length() == 0)
+}
+
+test "data: esc from PIN returns to the data menu and clears the PIN" {
+    var app = checked("needs-user")
+    handle(&app, enterKey())
+    typeText(&app, "2468")
+    handle(&app, backKey())
+    expect(app.screen == dataMenuScreen())
+    expect(app.pin.length() == 0)
+}
+
+test "data: without a PIN verifier risky damage is not repaired" {
+    var app = checked("nopin")
+    handle(&app, enterKey())
+    expect(app.screen == dataMenuScreen())
+    expect(app.core.dataRepairs == 0)
+}
+
+test "data: start is refused until the partition is repaired" {
+    var app = dataCase("needs-user")
+    app.dataSelected = 3
+    handle(&app, enterKey())
+    expect(text.Contains(app.toast, "still needs a repair"))
+    app.dataSelected = 4
+    handle(&app, enterKey())
+    expect(app.screen == menuScreen())
+    handle(&app, backKey())
+    expect(app.screen == dataMenuScreen())
+}

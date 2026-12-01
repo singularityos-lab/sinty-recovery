@@ -1,0 +1,567 @@
+package main
+
+import std.format
+import std.text
+import texts
+
+fn header(painter Painter, app App, title String) void {
+    painter.paint(background())
+    const middle = painter.width / 2.0
+    painter.text(
+        "bold 34",
+        "Sinty Recovery",
+        middle,
+        84.0,
+        centre(),
+        foreground()
+    )
+    painter.text("20", title, middle, 150.0, centre(), dim())
+    if text.ByteLen(app.status.current) > 0 {
+        painter.text(
+            "14",
+            app.status.current,
+            middle,
+            painter.height - 26.0,
+            centre(),
+            dim()
+        )
+    }
+    if text.ByteLen(app.toast) > 0 {
+        painter.text(
+            "16",
+            app.toast,
+            middle,
+            painter.height - 54.0,
+            centre(),
+            accent()
+        )
+    }
+}
+
+// Draws a list of choices with one selected and returns the height below
+// the last one.
+fn choices(
+    painter Painter,
+    items texts.List,
+    selected i32,
+    top f64,
+    rowHeight f64,
+    gap f64
+) f64 {
+    const rowWidth = 520.0
+    const x = (painter.width - rowWidth) / 2.0
+    var y = top
+    var index i32 = 0
+    while index < items.Len() {
+        const on = index == selected
+        if on {
+            painter.box(x, y, rowWidth, rowHeight, accent(), 0.22)
+            painter.outline(x, y, rowWidth, rowHeight, accent())
+        }
+        if !on {
+            painter.box(x, y, rowWidth, rowHeight, foreground(), 0.06)
+        }
+        painter.middle(
+            "22",
+            items.At(index),
+            x + 28.0,
+            y,
+            rowHeight,
+            left(),
+            foreground()
+        )
+        y += rowHeight + gap
+        index += 1
+    }
+    y
+}
+
+fn lockLine(app App) String {
+    if !app.lockRead return "Bootloader state unavailable."
+    if app.lock.locked return "Bootloader: locked. Verified boot is on."
+    "Bootloader: unlocked. Verified boot is off."
+}
+
+fn drawMenu(painter Painter, app App) void {
+    var title = "Not connected. Reinstall needs wifi."
+    if app.status.online {
+        title = "Connected. Choose an action."
+    }
+    header(painter, app, title)
+    const middle = painter.width / 2.0
+    if text.ByteLen(app.status.reason) > 0 {
+        painter.text(
+            "18",
+            "Sinty OS could not start: " + app.status.reason + ".",
+            middle,
+            196.0,
+            centre(),
+            warning()
+        )
+    }
+    const y = choices(
+        painter,
+        menuItems(),
+        app.menuSelected,
+        painter.height / 2.0 - 120.0,
+        64.0,
+        18.0
+    )
+    var color = dim()
+    if app.lockRead && !app.lock.locked {
+        color = warning()
+    }
+    painter.text("16", lockLine(app), middle, y + 16.0, centre(), color)
+}
+
+fn signalText(app App, index i32) String {
+    var kind = "open"
+    if app.networks.isSecure(index) {
+        kind = "lock"
+    }
+    kind + " " + format.I32(app.networks.signal(index))
+}
+
+fn drawWifi(painter Painter, app App) void {
+    var title = "Scanning for networks..."
+    if app.networks.count() > 0 {
+        title = "Pick a network."
+    }
+    header(painter, app, title)
+    const rowWidth = 560.0
+    const rowHeight = 46.0
+    const x = (painter.width - rowWidth) / 2.0
+    var y = 210.0
+    var index i32 = 0
+    while index < app.networks.count() && index < 9 {
+        const on = index == app.networkSelected
+        var color = foreground()
+        var alpha = 0.05
+        if on {
+            color = accent()
+            alpha = 0.22
+        }
+        painter.box(x, y, rowWidth, rowHeight, color, alpha)
+        painter.middle(
+            "19",
+            app.networks.name(index),
+            x + 22.0,
+            y,
+            rowHeight,
+            left(),
+            foreground()
+        )
+        painter.middle(
+            "14",
+            signalText(app, index),
+            x + rowWidth - 22.0,
+            y,
+            rowHeight,
+            right(),
+            dim()
+        )
+        y += rowHeight + 8.0
+        index += 1
+    }
+    painter.text(
+        "14",
+        "Enter select   Esc back",
+        painter.width / 2.0,
+        painter.height - 88.0,
+        centre(),
+        dim()
+    )
+}
+
+fn keyLabel(app App, row String, column u64) String {
+    var code = texts.ByteAt(row, column)
+    if app.keyShift && code >= 97 && code <= 122 {
+        code -= 32
+    }
+    asciiOf(code)
+}
+
+fn drawKeyboard(painter Painter, app App, top f64) void {
+    const keyHeight = 52.0
+    const keyWidth = 52.0
+    const gap = 8.0
+    var y = top
+    var row i32 = 0
+    while row < 4 {
+        const keys = keyboardRow(row)
+        const count = text.ByteLen(keys)
+        const rowWidth = f64.From(rowLength(row)) * (keyWidth + gap) - gap
+        var x = (painter.width - rowWidth) / 2.0
+        var column u64 = 0
+        while column < count {
+            const at = i32.From(column) else {
+                return
+            }
+            const on = row == app.keyRow && at == app.keyColumn
+            var color = foreground()
+            var alpha = 0.07
+            if on {
+                color = accent()
+                alpha = 0.30
+            }
+            painter.box(x, y, keyWidth, keyHeight, color, alpha)
+            painter.middle(
+                "22",
+                keyLabel(app, keys, column),
+                x + keyWidth / 2.0,
+                y,
+                keyHeight,
+                centre(),
+                foreground()
+            )
+            x += keyWidth + gap
+            column += 1
+        }
+        y += keyHeight + gap
+        row += 1
+    }
+}
+
+fn drawEntry(
+    painter Painter,
+    app App,
+    shown String,
+    top f64,
+    hint String
+) void {
+    const fieldWidth = 520.0
+    const x = (painter.width - fieldWidth) / 2.0
+    const fieldHeight = 52.0
+    painter.box(x, top, fieldWidth, fieldHeight, foreground(), 0.08)
+    painter.middle(
+        "22",
+        shown,
+        x + 20.0,
+        top,
+        fieldHeight,
+        left(),
+        foreground()
+    )
+    drawKeyboard(painter, app, top + 90.0)
+    painter.text(
+        "14",
+        hint,
+        painter.width / 2.0,
+        painter.height - 92.0,
+        centre(),
+        dim()
+    )
+}
+
+fn stars(count i32) String {
+    var out = ""
+    var index i32 = 0
+    while index < count {
+        out = out + "*"
+        index += 1
+    }
+    out
+}
+
+fn drawPassword(painter Painter, app App) void {
+    header(painter, app, "Password for " + app.ssid)
+    drawEntry(
+        painter,
+        app,
+        stars(app.password.length()),
+        210.0,
+        "arrows move   Enter type   Tab shift   F2 connect   Backspace del   " +
+        "Esc back"
+    )
+}
+
+// Draws a tinted card with a title and lines of text under it, and
+// returns the height below the last line.
+fn card(
+    painter Painter,
+    width f64,
+    height f64,
+    color Color,
+    alpha f64,
+    title String,
+    lines texts.List,
+    lineColor Color
+) f64 {
+    const x = (painter.width - width) / 2.0
+    const y = 210.0
+    painter.box(x, y, width, height, color, alpha)
+    painter.text("bold 24", title, x + 36.0, y + 34.0, left(), color)
+    var lineY = y + 92.0
+    var index i32 = 0
+    while index < lines.Len() {
+        painter.text("19", lines.At(index), x + 36.0, lineY, left(), lineColor)
+        lineY += 42.0
+        index += 1
+    }
+    lineY
+}
+
+fn drawUnlockWarn(painter Painter, app App) void {
+    header(painter, app, "Unlock bootloader")
+    var lines = texts.NewList()
+    lines.Append(
+        "Every account, file and setting on this device is deleted and " +
+        "cannot " +
+        "be recovered."
+    )
+    lines.Append(
+        "Verified boot is disabled. The system will no longer check that its " +
+        "software is genuine."
+    )
+    lines.Append(
+        "This device will show an unlocked-state warning at every boot from " +
+        "now on."
+    )
+    lines.Append("Locking the bootloader again also erases all user data.")
+    const title = "Unlocking the bootloader erases all user data."
+    discard card(
+        painter,
+        900.0,
+        300.0,
+        warning(),
+        0.12,
+        title,
+        lines,
+        foreground()
+    )
+    painter.text(
+        "16",
+        "Esc cancels and returns to the menu. Enter continues to the " +
+        "confirmation step.",
+        painter.width / 2.0,
+        560.0,
+        centre(),
+        dim()
+    )
+}
+
+fn drawUnlockBlocked(painter Painter, app App) void {
+    header(painter, app, "Unlock bootloader")
+    var lines = texts.NewList()
+    lines.Append(
+        "Unlocking must first be allowed by the owner, from the running system."
+    )
+    lines.Append(
+        "Open Settings, go to System, and turn on \"Allow bootloader unlock\"."
+    )
+    lines.Append(
+        "Recovery cannot grant this by itself. A lost or seized device stays " +
+        "protected."
+    )
+    const title = "This device does not allow unlocking."
+    const below = card(
+        painter,
+        900.0,
+        260.0,
+        warning(),
+        0.12,
+        title,
+        lines,
+        foreground()
+    )
+    if text.ByteLen(app.blockReason) > 0 {
+        const x = (painter.width - 900.0) / 2.0
+        painter.text(
+            "16",
+            app.blockReason,
+            x + 36.0,
+            below + 6.0,
+            left(),
+            dim()
+        )
+    }
+    painter.text(
+        "16",
+        "Esc returns to the menu.",
+        painter.width / 2.0,
+        520.0,
+        centre(),
+        dim()
+    )
+}
+
+fn drawConfirm(
+    painter Painter,
+    app App,
+    word String,
+    ready String,
+    waiting String
+) void {
+    header(painter, app, "Type " + word + " to confirm")
+    const matches = app.wordIs(word)
+    drawEntry(
+        painter,
+        app,
+        app.word,
+        200.0,
+        "arrows move   Enter type   Tab shift   Backspace del   Esc back"
+    )
+    var message = text.Copy(waiting)
+    var color = dim()
+    if matches {
+        message = text.Copy(ready)
+        color = warning()
+    }
+    painter.text(
+        "18",
+        message,
+        painter.width / 2.0,
+        painter.height - 130.0,
+        centre(),
+        color
+    )
+}
+
+fn drawUnlockConfirm(painter Painter, app App) void {
+    drawConfirm(
+        painter,
+        app,
+        unlockWord(),
+        "Press F2 to unlock the bootloader and erase this device.",
+        "Type the word UNLOCK exactly. Nothing happens until it matches."
+    )
+}
+
+fn drawDataConfirm(painter Painter, app App) void {
+    drawConfirm(
+        painter,
+        app,
+        repairWord(),
+        "Press F2 to repair. Damaged files may be removed.",
+        "Type the word REPAIR exactly. Nothing happens until it matches."
+    )
+}
+
+fn drawPin(painter Painter, app App, note String) void {
+    header(painter, app, "Confirm ownership")
+    drawEntry(
+        painter,
+        app,
+        stars(app.pin.length()),
+        200.0,
+        "Enter PIN   F2 continue   Backspace del   Esc cancel"
+    )
+    painter.text(
+        "16",
+        note,
+        painter.width / 2.0,
+        painter.height - 130.0,
+        centre(),
+        dim()
+    )
+}
+
+fn drawProgress(painter Painter, app App) void {
+    header(painter, app, "Working")
+    const barWidth = 560.0
+    const x = (painter.width - barWidth) / 2.0
+    const y = painter.height / 2.0
+    const middle = painter.width / 2.0
+    var message = "Please wait..."
+    if text.ByteLen(app.status.message) > 0 {
+        message = text.Copy(app.status.message)
+    }
+    painter.above("22", message, middle, y - 14.0, centre(), foreground())
+    painter.box(x, y, barWidth, 20.0, foreground(), 0.10)
+    var percent = app.status.progress
+    if percent < 0 {
+        percent = 0
+    }
+    const share = f64.From(percent)
+    painter.box(x, y, barWidth * share / 100.0, 20.0, accent(), 1.0)
+    painter.text(
+        "16",
+        format.I32(percent) + "%",
+        middle,
+        y + 50.0,
+        centre(),
+        dim()
+    )
+    if app.status.state == done() {
+        var closing = "Done. Reboot to finish.  (F12 to reboot)"
+        if app.data.isBroken() {
+            closing = "Done.  Esc to go back."
+        }
+        painter.text("18", closing, middle, y + 90.0, centre(), accent())
+    }
+    if app.status.state == failed() {
+        painter.text(
+            "18",
+            "Failed.  Esc to go back.",
+            middle,
+            y + 90.0,
+            centre(),
+            warning()
+        )
+    }
+}
+
+fn renderUnlock(painter Painter, app App) void {
+    if app.screen == unlockWarnScreen() {
+        drawUnlockWarn(painter, app)
+        return
+    }
+    if app.screen == unlockPinScreen() {
+        drawPin(
+            painter,
+            app,
+            "The PIN is checked again before any data is erased."
+        )
+        return
+    }
+    if app.screen == unlockConfirmScreen() {
+        drawUnlockConfirm(painter, app)
+        return
+    }
+    drawUnlockBlocked(painter, app)
+}
+
+fn renderData(painter Painter, app App) void {
+    if app.screen == dataMenuScreen() {
+        drawDataMenu(painter, app)
+        return
+    }
+    if app.screen == dataPinScreen() {
+        drawPin(
+            painter,
+            app,
+            "The owner's PIN is checked before the data partition is changed."
+        )
+        return
+    }
+    drawDataConfirm(painter, app)
+}
+
+fn render(painter Painter, app App) void {
+    const screen = app.screen
+    if screen == menuScreen() {
+        drawMenu(painter, app)
+        return
+    }
+    if screen == wifiScreen() {
+        drawWifi(painter, app)
+        return
+    }
+    if screen == passwordScreen() {
+        drawPassword(painter, app)
+        return
+    }
+    if screen == progressScreen() {
+        drawProgress(painter, app)
+        return
+    }
+    if screen == pairingScreen() {
+        drawPairing(painter, app)
+        return
+    }
+    if screen >= dataMenuScreen() {
+        renderData(painter, app)
+        return
+    }
+    renderUnlock(painter, app)
+}

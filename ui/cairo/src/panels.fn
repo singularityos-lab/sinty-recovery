@@ -1,0 +1,357 @@
+package main
+
+import std.format
+import std.text
+import texts
+
+fn pairingWidth() f64 {
+    1060.0
+}
+
+fn pairingClosing(painter Painter, message String) void {
+    painter.text("16", message, painter.width / 2.0, 500.0, centre(), dim())
+}
+
+fn drawPairingUnread(painter Painter, app App) void {
+    var lines = texts.NewList()
+    lines.Append(
+        "No pairing code is shown and no machine can pair with this device " +
+        "right now."
+    )
+    lines.Append(
+        "Recovery refuses rather than display a code it cannot vouch for."
+    )
+    const below = card(
+        painter,
+        pairingWidth(),
+        240.0,
+        warning(),
+        0.12,
+        "The pairing state could not be read.",
+        lines,
+        foreground()
+    )
+    if text.ByteLen(app.pairNote) > 0 {
+        const x = (painter.width - pairingWidth()) / 2.0
+        painter.text("16", app.pairNote, x + 36.0, below + 6.0, left(), dim())
+    }
+    pairingClosing(painter, "Esc returns to the menu.")
+}
+
+fn drawPairingLocked(painter Painter, app App) void {
+    var lines = texts.NewList()
+    lines.Append(
+        "No code is shown for another " +
+        "" + format.I32(app.pairing.lockedFor) + " s."
+    )
+    lines.Append("A code shown now would only be refused, so none is shown.")
+    lines.Append("Esc and start again once the wait is over.")
+    discard card(
+        painter,
+        pairingWidth(),
+        240.0,
+        warning(),
+        0.12,
+        "Pairing is locked after too many wrong attempts.",
+        lines,
+        foreground()
+    )
+    pairingClosing(painter, "Esc returns to the menu.")
+}
+
+fn drawPairingClosed(painter Painter) void {
+    var lines = texts.NewList()
+    lines.Append(
+        "The code has expired, or the session was closed. Nothing is on " +
+        "offer " +
+        "right now."
+    )
+    lines.Append(
+        "A code lives for a couple of minutes only, and is never shown once " +
+        "it " +
+        "is spent."
+    )
+    lines.Append(
+        "Pairing in recovery lasts for this session only and is never " +
+        "remembered."
+    )
+    discard card(
+        painter,
+        pairingWidth(),
+        240.0,
+        foreground(),
+        0.06,
+        "No pairing code is open.",
+        lines,
+        dim()
+    )
+    pairingClosing(
+        painter,
+        "Esc returns to the menu. Open the debug bridge again for a new code."
+    )
+}
+
+fn drawRequester(painter Painter, app App, x f64, top f64) void {
+    if app.pairing.hasRequest() {
+        painter.text(
+            "16",
+            "Key fingerprint of the machine asking. Check it matches the one " +
+            "it shows.",
+            x + 36.0,
+            top + 20.0,
+            left(),
+            dim()
+        )
+        painter.text(
+            "20",
+            app.pairing.fingerprint,
+            x + 36.0,
+            top + 54.0,
+            left(),
+            foreground()
+        )
+        if text.ByteLen(app.pairing.label) > 0 {
+            painter.text(
+                "16",
+                app.pairing.label,
+                x + 36.0,
+                top + 88.0,
+                left(),
+                dim()
+            )
+        }
+        return
+    }
+    painter.text(
+        "16",
+        "No machine has presented a key yet.",
+        x + 36.0,
+        top + 20.0,
+        left(),
+        dim()
+    )
+    painter.text(
+        "19",
+        "Its fingerprint appears here as soon as one does. Check it before " +
+        "typing " +
+        "the code.",
+        x + 36.0,
+        top + 54.0,
+        left(),
+        dim()
+    )
+}
+
+fn drawPairingCode(painter Painter, app App) void {
+    const width = pairingWidth()
+    const x = (painter.width - width) / 2.0
+    const y = 210.0
+    const middle = painter.width / 2.0
+    painter.box(x, y, width, 150.0, accent(), 0.14)
+    painter.text(
+        "18",
+        "On the development machine, run the pairing command and type this " +
+        "code there.",
+        x + 36.0,
+        y + 24.0,
+        left(),
+        dim()
+    )
+    painter.middle(
+        "bold 64",
+        app.pairing.code,
+        middle,
+        y + 46.0,
+        96.0,
+        centre(),
+        foreground()
+    )
+    var color = dim()
+    if app.pairing.expiresIn <= 20 {
+        color = warning()
+    }
+    painter.text(
+        "18",
+        "Expires in " +
+        "" + format.I32(app.pairing.expiresIn) + " s   Wrong attempts so far " +
+        format.I32(app.pairing.attempts),
+        middle,
+        y + 168.0,
+        centre(),
+        color
+    )
+    const top = y + 210.0
+    painter.box(x, top, width, 118.0, foreground(), 0.06)
+    drawRequester(painter, app, x, top)
+    painter.text(
+        "bold 19",
+        "Anyone who can read this code can connect to this device.",
+        middle,
+        top + 152.0,
+        centre(),
+        warning()
+    )
+    painter.text(
+        "16",
+        "Esc cancels pairing and returns to the menu. Cancelling is safe and " +
+        "grants nothing.",
+        middle,
+        top + 188.0,
+        centre(),
+        dim()
+    )
+}
+
+fn drawPairing(painter Painter, app App) void {
+    header(painter, app, "Debug bridge")
+    if !app.pairRead {
+        drawPairingUnread(painter, app)
+        return
+    }
+    if app.pairing.locked() {
+        drawPairingLocked(painter, app)
+        return
+    }
+    if !app.pairShowsCode() {
+        drawPairingClosed(painter)
+        return
+    }
+    drawPairingCode(painter, app)
+}
+
+fn dataCard(painter Painter, color Color, title String, lines texts.List) void {
+    var width = 900.0
+    if painter.width - 64.0 < width {
+        width = painter.width - 64.0
+    }
+    const x = (painter.width - width) / 2.0
+    const y = 206.0
+    painter.box(x, y, width, 150.0, color, 0.12)
+    painter.text("bold 24", title, x + 32.0, y + 26.0, left(), color)
+    var lineY = y + 76.0
+    var index i32 = 0
+    while index < lines.Len() {
+        painter.text(
+            "18",
+            lines.At(index),
+            x + 32.0,
+            lineY,
+            left(),
+            foreground()
+        )
+        lineY += 30.0
+        index += 1
+    }
+}
+
+fn two(first String, second String) texts.List {
+    var lines = texts.NewList()
+    lines.Append(text.Copy(first))
+    lines.Append(text.Copy(second))
+    lines
+}
+
+fn one(first String) texts.List {
+    var lines = texts.NewList()
+    lines.Append(text.Copy(first))
+    lines
+}
+
+// Picks the card of the data menu for what is known of the partition.
+fn drawDataVerdict(painter Painter, app App) void {
+    if app.data.is("clean") {
+        dataCard(
+            painter,
+            accent(),
+            "The data partition checks clean.",
+            one("Choose Start Sinty OS to boot normally.")
+        )
+        return
+    }
+    if app.data.is("accounting") {
+        dataCard(
+            painter,
+            accent(),
+            "The damage can be repaired safely.",
+            two(
+                "Only file system counters are wrong. No file is removed.",
+                "Choose Repair the data partition."
+            )
+        )
+        return
+    }
+    if app.data.is("unrepairable") {
+        dataCard(
+            painter,
+            warning(),
+            "This data partition cannot be repaired.",
+            two(
+                "Its file system records are destroyed. Nothing was changed.",
+                "Save a report, then reinstall from More recovery options."
+            )
+        )
+        return
+    }
+    var second = "The owner's PIN cannot be checked on this device."
+    var third = "Save a report, then reinstall or copy the files elsewhere."
+    if app.data.pin {
+        second = "Files that cannot be read back may be lost."
+        third = "The owner's PIN and the word REPAIR are asked first."
+    }
+    dataCard(
+        painter,
+        warning(),
+        "Repairing may remove damaged files.",
+        two(second, third)
+    )
+}
+
+fn drawDataState(painter Painter, app App) void {
+    if app.status.state == working() {
+        var message = "Checking the data partition..."
+        if text.ByteLen(app.status.message) > 0 {
+            message = text.Copy(app.status.message)
+        }
+        dataCard(
+            painter,
+            foreground(),
+            message,
+            two(
+                "The check only reads the disk. Nothing is written.",
+                "It can take a while on a large disk."
+            )
+        )
+        return
+    }
+    if app.data.fixed {
+        dataCard(
+            painter,
+            accent(),
+            "The data partition was repaired.",
+            two(
+                "Choose Start Sinty OS to boot normally.",
+                "Save a report to keep a record of the repair."
+            )
+        )
+        return
+    }
+    if text.ByteLen(app.data.verdict) == 0 {
+        dataCard(
+            painter,
+            foreground(),
+            "Sinty OS could not open the data partition.",
+            two(
+                "Your files are still on it.",
+                "Choose Check again to see what is wrong. Nothing is changed."
+            )
+        )
+        return
+    }
+    drawDataVerdict(painter, app)
+}
+
+fn drawDataMenu(painter Painter, app App) void {
+    header(painter, app, "The data partition needs attention")
+    drawDataState(painter, app)
+    discard choices(painter, dataItems(), app.dataSelected, 386.0, 52.0, 12.0)
+}

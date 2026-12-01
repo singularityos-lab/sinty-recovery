@@ -1,0 +1,139 @@
+package main
+
+import std.bytes
+import std.parse
+import std.text
+import texts
+
+// Returns the longest start of some bytes that is valid UTF-8: a value
+// cut at its byte limit may end inside a character.
+fn validStart(data bytes.Bytes) String {
+    var size = lengthOf(data)
+    while size > 0 {
+        const part = data.Slice(0, size) else {
+            return ""
+        }
+        const written = part.Text() else {
+            size -= 1
+            continue
+        }
+        return written
+    }
+    ""
+}
+
+fn lengthOf(data bytes.Bytes) u64 {
+    const size = data.Len() else {
+        return 0
+    }
+    size
+}
+
+// Cuts a text to at most `limit` bytes, at a character boundary.
+fn clip(value String, limit u64) String {
+    if text.ByteLen(value) <= limit return text.Copy(value)
+    const whole = bytes.FromText(value)
+    const part = whole.Slice(0, limit) else {
+        return ""
+    }
+    validStart(part)
+}
+
+// Finds what follows the colon after the first `"key"` in a flat JSON
+// object, with the blanks before the value skipped. Like the readers of
+// the agent's answers it works on any text holding the key, which is all
+// a flat answer needs.
+fn valueAfter(body String, key String) Option<String> {
+    const quoted = "\"" + key + "\""
+    const found = text.Find(body, quoted)
+    var at u64 = 0
+    match found {
+        None: {
+            return .None
+        }
+        Some(index): {
+            at = index + text.ByteLen(quoted)
+        }
+    }
+    const size = text.ByteLen(body)
+    while at < size && texts.ByteAt(body, at) != 58 {
+        at += 1
+    }
+    if at >= size return .None
+    at += 1
+    while at < size {
+        const code = texts.ByteAt(body, at)
+        if code != 32 && code != 9 break
+        at += 1
+    }
+    .Some(texts.Slice(body, at, size))
+}
+
+// Reads a string field, at most `limit` bytes of it. A backslash takes the
+// byte after it as it is. An absent or non-string field reads as empty.
+fn stringField(body String, key String, limit u64) String {
+    const found = valueAfter(body, key)
+    var value = ""
+    match found {
+        None: {
+            return ""
+        }
+        Some(rest): {
+            value = rest
+        }
+    }
+    if texts.ByteAt(value, 0) != 34 || text.ByteLen(value) == 0 return ""
+    const opened = bytes.NewBuilder(limit) else {
+        return ""
+    }
+    var out = opened
+    const size = text.ByteLen(value)
+    var index u64 = 1
+    var written u64 = 0
+    while index < size && texts.ByteAt(value, index) != 34 && written < limit {
+        if texts.ByteAt(value, index) == 92 && index + 1 < size {
+            index += 1
+        }
+        // The builder holds `limit` bytes and `written` stays below it.
+        discard out.WriteByte(texts.ByteAt(value, index))
+        written += 1
+        index += 1
+    }
+    const done = out.Finish() else {
+        return ""
+    }
+    validStart(done)
+}
+
+fn isNumberByte(code u64) bool {
+    code == 45 || (code >= 48 && code <= 57)
+}
+
+// Reads an integer field; an absent or malformed one reads as `fallback`.
+fn intField(body String, key String, fallback i32) i32 {
+    const found = valueAfter(body, key)
+    match found {
+        None: fallback
+        Some(rest): {
+            var end u64 = 0
+            const size = text.ByteLen(rest)
+            while end < size && isNumberByte(texts.ByteAt(rest, end)) {
+                end += 1
+            }
+            if end == 0 return fallback
+            const value = parse.I32(texts.Slice(rest, 0, end)) else {
+                return fallback
+            }
+            value
+        }
+    }
+}
+
+// Reads a boolean field: true only when the value is `true`.
+fn boolField(body String, key String, fallback bool) bool {
+    const found = valueAfter(body, key)
+    match found {
+        None: fallback
+        Some(rest): text.StartsWith(rest, "true")
+    }
+}

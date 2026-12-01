@@ -14,10 +14,10 @@
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 SECS="${1:-8}"
-UI="$HERE/zig-out/bin/sinty-recovery-ui"
+UI="$HERE/../../sinty-recovery-ui"
 AGENT="$(command -v atom-recovery || echo "$HERE/../../atom-recovery")"
 
-[ -x "$UI" ] || { echo "build the UI first: zig build"; exit 1; }
+[ -x "$UI" ] || { echo "build the UI first: make build"; exit 1; }
 
 echo "== load vkms (virtual KMS) =="
 modprobe vkms 2>/dev/null || { echo "vkms unavailable; need CONFIG_DRM_VKMS"; exit 1; }

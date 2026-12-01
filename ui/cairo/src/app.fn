@@ -1,0 +1,284 @@
+package main
+
+import std.text
+import texts
+
+fn menuScreen() i32 {
+    0
+}
+
+fn wifiScreen() i32 {
+    1
+}
+
+fn passwordScreen() i32 {
+    2
+}
+
+fn progressScreen() i32 {
+    3
+}
+
+fn unlockWarnScreen() i32 {
+    4
+}
+
+fn unlockPinScreen() i32 {
+    5
+}
+
+fn unlockConfirmScreen() i32 {
+    6
+}
+
+fn unlockBlockedScreen() i32 {
+    7
+}
+
+fn pairingScreen() i32 {
+    8
+}
+
+fn dataMenuScreen() i32 {
+    9
+}
+
+fn dataPinScreen() i32 {
+    10
+}
+
+fn dataConfirmScreen() i32 {
+    11
+}
+
+fn unlockWord() String {
+    "UNLOCK"
+}
+
+fn repairWord() String {
+    "REPAIR"
+}
+
+fn menuItems() texts.List {
+    var items = texts.NewList()
+    items.Append("Reinstall Sinty")
+    items.Append("Repair")
+    items.Append("Repair boot loader")
+    items.Append("Unlock bootloader")
+    items
+}
+
+fn dataItems() texts.List {
+    var items = texts.NewList()
+    items.Append("Repair the data partition")
+    items.Append("Check again")
+    items.Append("Save a report")
+    items.Append("Start Sinty OS")
+    items.Append("More recovery options")
+    items
+}
+
+// Returns a row of the on-screen keyboard.
+fn keyboardRow(row i32) String {
+    if row == 0 return "1234567890"
+    if row == 1 return "qwertyuiop"
+    if row == 2 return "asdfghjkl"
+    "zxcvbnm"
+}
+
+fn rowLength(row i32) i32 {
+    const length = i32.From(text.ByteLen(keyboardRow(row))) else {
+        return 1
+    }
+    length
+}
+
+// Everything the recovery UI shows and remembers between two frames.
+struct App {
+    core Core
+    width f64
+    height f64
+    screen i32
+    menuSelected i32
+    dataSelected i32
+    data DataState
+    networks Networks
+    networkSelected i32
+    password Secret
+    pin Secret
+    ssid String
+    word String
+    lock LockState
+    lockRead bool
+    blockReason String
+    pairing Pairing
+    pairRead bool
+    pairNote String
+    keyRow i32
+    keyColumn i32
+    keyShift bool
+    status Status
+    toast String
+    shiftHeld bool
+    typed u64
+
+    fn say(&self, message String) void {
+        self.toast = clip(message, 159)
+    }
+
+    fn home(self) i32 {
+        if self.data.isBroken() return dataMenuScreen()
+        menuScreen()
+    }
+
+    fn pairShowsCode(self) bool {
+        self.pairRead && self.pairing.active && !self.pairing.locked() &&
+            text.ByteLen(self.pairing.code) > 0
+    }
+
+    fn wordIs(self, expected String) bool {
+        self.word == expected
+    }
+
+    // Tells which field typing goes to: the confirmation word, the PIN or
+    // the wifi password.
+    fn typesWord(self) bool {
+        self.screen == unlockConfirmScreen() ||
+            self.screen == dataConfirmScreen()
+    }
+
+    fn typesPin(self) bool {
+        self.screen == unlockPinScreen() || self.screen == dataPinScreen()
+    }
+
+    fn put(&self, code u64) void {
+        if self.typesWord() {
+            if text.ByteLen(self.word) < 31 {
+                self.word = self.word + texts.Slice(asciiOf(code), 0, 1)
+            }
+            return
+        }
+        if self.typesPin() {
+            self.pin.push(code)
+            return
+        }
+        self.password.push(code)
+    }
+
+    fn erase(&self) void {
+        if self.typesWord() {
+            const size = text.ByteLen(self.word)
+            if size > 0 {
+                self.word = texts.Slice(self.word, 0, size - 1)
+            }
+            return
+        }
+        if self.typesPin() {
+            self.pin.pop()
+            return
+        }
+        self.password.pop()
+    }
+
+    fn typeKey(&self) void {
+        const column = u64.From(self.keyColumn) else {
+            return
+        }
+        var code = texts.ByteAt(keyboardRow(self.keyRow), column)
+        if self.keyShift && code >= 97 && code <= 122 {
+            code -= 32
+        }
+        self.put(code)
+    }
+
+    fn moveOnKeyboard(&self, event i32) void {
+        if event == upKey() {
+            self.keyRow = (self.keyRow + 3) % 4
+        }
+        if event == downKey() {
+            self.keyRow = (self.keyRow + 1) % 4
+        }
+        const length = rowLength(self.keyRow)
+        if event == leftKey() {
+            self.keyColumn = (self.keyColumn + length - 1) % length
+        }
+        if event == rightKey() {
+            self.keyColumn = (self.keyColumn + 1) % length
+        }
+        if self.keyColumn >= length {
+            self.keyColumn = length - 1
+        }
+    }
+
+    // Moves on the keyboard and types with it; keys typed on a real
+    // keyboard go straight to the field.
+    fn keyboard(&self, event i32) void {
+        self.moveOnKeyboard(event)
+        if event == enterKey() {
+            self.typeKey()
+        }
+        if event == shiftKey() {
+            self.keyShift = !self.keyShift
+        }
+        if event == deleteKey() {
+            self.erase()
+        }
+        if event == characterKey() {
+            self.put(self.typed)
+        }
+    }
+
+    fn clearWord(&self) void {
+        self.word = ""
+    }
+
+    fn clearEntry(&self) void {
+        self.word = ""
+        self.pin.clear()
+    }
+
+    fn resetKeyboard(&self, shifted bool) void {
+        self.keyRow = 0
+        self.keyColumn = 0
+        self.keyShift = shifted
+    }
+}
+
+// Returns the ASCII character of a byte value as a one-byte text.
+fn asciiOf(code u64) String {
+    const table = " !\"#$%&'()*+,-./0123456789:;<=>?@" +
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+    if code < 32 || code > 126 return " "
+    texts.Slice(table, code - 32, code - 31)
+}
+
+fn newApp($core Core) App {
+    App {
+        core = core
+        width = 1600.0
+        height = 900.0
+        screen = menuScreen()
+        menuSelected = 0
+        dataSelected = 0
+        data = healthyData()
+        networks = noNetworks()
+        networkSelected = 0
+        password = newSecret(127)
+        pin = newSecret(256)
+        ssid = ""
+        word = ""
+        lock = unknownLock()
+        lockRead = false
+        blockReason = ""
+        pairing = noPairing()
+        pairRead = false
+        pairNote = ""
+        keyRow = 0
+        keyColumn = 0
+        keyShift = false
+        status = emptyStatus()
+        toast = ""
+        shiftHeld = false
+        typed = 0
+    }
+}

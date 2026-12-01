@@ -1,0 +1,581 @@
+package main
+
+import linux
+import std.bytes
+import std.format
+import std.text
+import std.time
+import texts
+
+// How the in-process stand-in for the agent behaves, for work without a
+// device.
+struct MockOptions {
+    enabled bool
+    armed bool
+    sdbPending bool
+    data String
+    reason String
+}
+
+// An answer that carries a sentence for the screen.
+struct Reply {
+    ok bool
+    message String
+}
+
+fn reply(ok bool, message String) Reply {
+    Reply { ok = ok message = clip(message, 159) }
+}
+
+// The recovery agent as the UI sees it: its API over a Unix socket, or a
+// stand-in when the mock is on. The counters record which requests that
+// change the device were made.
+struct Core {
+    mock bool
+    socket String
+    sdbSocket String
+    reason String
+    online bool
+    state i32
+    ticks i32
+    message String
+    locked bool
+    armed bool
+    unlockCount i32
+    sdbActive bool
+    sdbPending bool
+    data DataState
+    damage String
+    disarmCalls i32
+    pairBegins i32
+    pairCancels i32
+    unlockCalls i32
+    dataRepairs i32
+
+    fn status(&self) Option<Status> {
+        if self.mock return .Some(self.mockStatus())
+        const body = request(self.socket, "GET", "/status", "", 8192) else {
+            return .None
+        }
+        .Some(Status {
+            online = boolField(body, "online", false)
+            current = stringField(body, "current", 63)
+            rollback = stringField(body, "rollback", 63)
+            state = intField(body, "state", 0)
+            progress = intField(body, "progress", -1)
+            message = stringField(body, "message", 159)
+            reason = stringField(body, "reason", 159)
+        })
+    }
+
+    fn mockStatus(&self) Status {
+        var out = emptyStatus()
+        out.online = self.online
+        out.current = "slotA@a1b2c3"
+        out.rollback = "slotB@d4e5f6"
+        out.reason = clip(self.reason, 159)
+        out.state = self.state
+        if self.state != working() {
+            out.message = text.Copy(self.message)
+            return out
+        }
+        self.ticks += 5
+        var percent = self.ticks
+        if percent >= 100 {
+            percent = 100
+            self.state = done()
+        }
+        out.progress = percent
+        out.message = phaseOf(percent)
+        out
+    }
+
+    fn scan(self) Networks {
+        var found = noNetworks()
+        if self.mock {
+            found.add("Sinty-Home", -48, true)
+            found.add("FASTWEB-9AB21C", -61, true)
+            found.add("TIM-4471102", -70, true)
+            found.add("Sinty-Guest", -74, false)
+            found.add("iliad-88F0", -82, true)
+            return found
+        }
+        const body = request(self.socket, "GET", "/scan", "", 8192) else {
+            return found
+        }
+        var rest = text.Copy(body)
+        while found.count() < 64 {
+            const at = text.Find(rest, "\"ssid\"")
+            var start u64 = 0
+            match at {
+                None: {
+                    break
+                }
+                Some(index): {
+                    start = index
+                }
+            }
+            const size = text.ByteLen(rest)
+            var end = start
+            while end < size && texts.ByteAt(rest, end) != 125 {
+                end += 1
+            }
+            const chunk = texts.Slice(rest, start, end)
+            found.add(
+                stringField(chunk, "ssid", 63),
+                intField(chunk, "signal", -90),
+                boolField(chunk, "secure", true)
+            )
+            var next = end + 1
+            if next > size {
+                next = size
+            }
+            rest = texts.Slice(rest, next, size)
+        }
+        found
+    }
+
+    fn connect(&self, ssid String, secret String) bool {
+        if self.mock {
+            self.online = true
+            self.message = "Connected."
+            return true
+        }
+        var name = ""
+        var key = ""
+        if !escaped(ssid, &name) || !escaped(secret, &key) return false
+        const body = "{\"ssid\":\"" + name + "\",\"psk\":\"" + key + "\"}"
+        const answer = request(
+            self.socket,
+            "POST",
+            "/connect",
+            body,
+            2048
+        ) else {
+            return false
+        }
+        boolField(answer, "ok", false)
+    }
+
+    fn startWork(&self) bool {
+        self.state = working()
+        self.ticks = 0
+        self.message = ""
+        true
+    }
+
+    fn post(&self, path String) bool {
+        if self.mock return self.startWork()
+        match request(self.socket, "POST", path, "{}", 512) {
+            Ok(_): true
+            Err(_): false
+        }
+    }
+
+    fn lockState(self) Option<LockState> {
+        if self.mock {
+            return .Some(LockState {
+                locked = self.locked
+                armed = self.armed
+                count = self.unlockCount
+            })
+        }
+        const body = request(self.socket, "GET", "/lock-state", "", 2048) else {
+            return .None
+        }
+        if !text.Contains(body, "\"locked\"") return .None
+        if !text.Contains(body, "\"unlock_armed\"") return .None
+        .Some(LockState {
+            locked = boolField(body, "locked", true)
+            armed = boolField(body, "unlock_armed", false)
+            count = intField(body, "unlock_count", 0)
+        })
+    }
+
+    fn disarmUnlock(&self) Reply {
+        self.disarmCalls += 1
+        if self.mock {
+            self.armed = false
+            return reply(true, "Bootloader unlock consent cleared.")
+        }
+        const body = "{\"armed\":false}"
+        const answer = request(
+            self.socket,
+            "POST",
+            "/arm-unlock",
+            body,
+            2048
+        ) else {
+            return reply(false, "")
+        }
+        reply(
+            boolField(answer, "ok", false),
+            stringField(answer, "message", 159)
+        )
+    }
+
+    fn pairing(self) Option<Pairing> {
+        if self.mock return .Some(self.mockPairing())
+        const body = request(
+            self.sdbSocket,
+            "GET",
+            "/pairing/state",
+            "",
+            8192
+        ) else {
+            return .None
+        }
+        parsePairing(body, now())
+    }
+
+    fn mockPairing(self) Pairing {
+        var out = noPairing()
+        if !self.sdbActive return out
+        out.active = true
+        out.code = "706816"
+        out.expiresIn = 96
+        if !self.sdbPending return out
+        out.attempts = 1
+        out.fingerprint = "9F4C 1AB2 07E5 D386 0BC7 4F21 A9E0 D5C8"
+        out.label = "workstation"
+        out
+    }
+
+    fn startPairing(&self) bool {
+        self.pairBegins += 1
+        if self.mock {
+            self.sdbActive = true
+            return true
+        }
+        const answer = request(
+            self.sdbSocket,
+            "POST",
+            "/pairing/start",
+            "{}",
+            2048
+        ) else {
+            return false
+        }
+        if !boolField(answer, "ok", false) return false
+        text.ByteLen(stringField(answer, "code", 15)) > 0
+    }
+
+    fn cancelPairing(&self) bool {
+        self.pairCancels += 1
+        if self.mock {
+            self.sdbActive = false
+            return true
+        }
+        const answer = request(
+            self.sdbSocket,
+            "POST",
+            "/pairing/cancel",
+            "{}",
+            2048
+        ) else {
+            return false
+        }
+        boolField(answer, "ok", false)
+    }
+
+    fn unlockBootloader(&self, confirm String, pin String) Reply {
+        self.unlockCalls += 1
+        if self.mock return self.mockUnlock(confirm, pin)
+        const size = text.ByteLen(confirm)
+        if size == 0 || size > 64 || !printable(confirm) return reply(false, "")
+        const pinSize = text.ByteLen(pin)
+        if pinSize < 4 || pinSize > 256 return reply(false, "")
+        var key = ""
+        if !escaped(pin, &key) return reply(false, "")
+        const body = "{\"confirm\":\"" + confirm + "\",\"pin\":\"" + key + "\"}"
+        const answer = request(
+            self.socket,
+            "POST",
+            "/unlock-bootloader",
+            body,
+            2048
+        ) else {
+            return reply(false, "")
+        }
+        reply(
+            boolField(answer, "ok", false),
+            stringField(answer, "message", 159)
+        )
+    }
+
+    fn mockUnlock(&self, confirm String, pin String) Reply {
+        if !self.armed || confirm != "UNLOCK" || text.ByteLen(pin) < 4 {
+            return reply(false, "The device refused the unlock request.")
+        }
+        self.locked = false
+        self.armed = false
+        self.unlockCount += 1
+        reply(self.startWork(), "")
+    }
+
+    fn dataState(self) Option<DataState> {
+        if self.mock return .Some(self.data.copied())
+        const body = request(self.socket, "GET", "/data", "", 1024) else {
+            return .None
+        }
+        if !text.Contains(body, "\"broken\"") return .None
+        .Some(DataState {
+            broken = stringField(body, "broken", 63)
+            verdict = stringField(body, "verdict", 23)
+            fixed = boolField(body, "fixed", false)
+            pin = boolField(body, "pin", false)
+        })
+    }
+
+    fn started(self, path String, body String) bool {
+        const answer = request(self.socket, "POST", path, body, 512) else {
+            return false
+        }
+        boolField(answer, "started", false)
+    }
+
+    fn checkData(&self) bool {
+        if !self.mock return self.started("/data-check", "{}")
+        if !self.data.fixed {
+            self.data.verdict = text.Copy(self.damage)
+        }
+        // The stand-in always starts.
+        discard self.startWork()
+        self.ticks = 90
+        true
+    }
+
+    fn repairData(&self, pin String, confirm String) bool {
+        self.dataRepairs += 1
+        if self.mock return self.mockRepair(pin, confirm)
+        if text.ByteLen(pin) > 256 || text.ByteLen(confirm) > 16 return false
+        var key = ""
+        if !escaped(pin, &key) || !printable(confirm) return false
+        const body = "{\"pin\":\"" + key + "\",\"confirm\":\"" + confirm + "\"}"
+        self.started("/data-repair", body)
+    }
+
+    fn mockRepair(&self, pin String, confirm String) bool {
+        const risky = self.data.verdict == "needs-user"
+        if risky && (text.ByteLen(pin) < 4 || confirm != "REPAIR") {
+            self.state = failed()
+            self.message = "Incorrect PIN. Nothing was changed."
+            return true
+        }
+        self.data.fixed = true
+        self.data.verdict = "clean"
+        self.startWork()
+    }
+
+    fn dataSync(self, path String) Reply {
+        const answer = request(self.socket, "POST", path, "{}", 1024) else {
+            return reply(false, "Sinty Recovery did not answer.")
+        }
+        reply(
+            boolField(answer, "ok", false),
+            stringField(answer, "message", 159)
+        )
+    }
+
+    fn saveReport(self) Reply {
+        if !self.mock return self.dataSync("/data-report")
+        reply(
+            true,
+            "The report was saved to the EFI partition as " +
+            "SINTYRECOVERY-20261106-235900.txt."
+        )
+    }
+
+    fn startSystem(self) Reply {
+        if !self.mock return self.dataSync("/data-start")
+        if self.data.fixed || self.data.verdict == "clean" {
+            return reply(true, "Sinty OS will start at the next boot.")
+        }
+        reply(false, "The data partition still needs a repair.")
+    }
+}
+
+fn phaseOf(percent i32) String {
+    if percent < 30 return "Downloading image..."
+    if percent < 70 return "Verifying signature..."
+    "Staging to slot..."
+}
+
+fn damageOf(kind String) String {
+    if kind == "accounting" return "accounting"
+    if kind == "unrepairable" return "unrepairable"
+    "needs-user"
+}
+
+fn mockData(kind String) DataState {
+    var data = healthyData()
+    if text.ByteLen(kind) == 0 return data
+    data.broken = "/dev/nvme0n1p2"
+    data.pin = kind != "nopin"
+    data
+}
+
+// Opens the agent at a socket, or the stand-in when the options ask for
+// it.
+fn newCore(socket String, options MockOptions) Core {
+    Core {
+        mock = options.enabled
+        socket = text.Copy(socket)
+        sdbSocket = "/run/sinty-sdb.sock"
+        reason = text.Copy(options.reason)
+        online = false
+        state = idle()
+        ticks = 0
+        message = ""
+        locked = true
+        armed = options.armed
+        unlockCount = 0
+        sdbActive = false
+        sdbPending = options.sdbPending
+        data = mockData(options.data)
+        damage = damageOf(options.data)
+        disarmCalls = 0
+        pairBegins = 0
+        pairCancels = 0
+        unlockCalls = 0
+        dataRepairs = 0
+    }
+}
+
+fn now() i64 {
+    const seconds = i64.From(time.Now().Unix()) else {
+        return 9223372036854775807
+    }
+    seconds
+}
+
+// Reads the pairing state the debug bridge reports. A code is shown only
+// while it is open and its expiry is known.
+fn parsePairing(body String, current i64) Option<Pairing> {
+    if !text.Contains(body, "\"active\"") return .None
+    if !text.Contains(body, "\"attempts\"") return .None
+    var out = noPairing()
+    out.attempts = intField(body, "attempts", 0)
+    out.fingerprint = stringField(body, "pending_fingerprint_display", 127)
+    out.label = stringField(body, "pending_label", 63)
+    match secondsUntil(body, "locked_until", current) {
+        None: {}
+        Some(left): {
+            out.lockedFor = left
+        }
+    }
+    if !boolField(body, "active", false) return .Some(out)
+    const code = stringField(body, "code", 15)
+    var left i32 = 0
+    match secondsUntil(body, "expires_at", current) {
+        None: {
+            return .None
+        }
+        Some(seconds): {
+            left = seconds
+        }
+    }
+    if text.ByteLen(code) == 0 return .None
+    if left == 0 return .Some(out)
+    out.code = code
+    out.active = true
+    out.expiresIn = left
+    .Some(out)
+}
+
+// Tells whether a text holds only printable ASCII other than the quote and
+// the backslash, as a confirmation word must.
+fn printable(value String) bool {
+    const size = text.ByteLen(value)
+    var index u64 = 0
+    while index < size {
+        const code = texts.ByteAt(value, index)
+        if code < 32 || code > 126 || code == 34 || code == 92 return false
+        index += 1
+    }
+    true
+}
+
+// Escapes a text for a JSON string; a control character refuses it.
+fn escaped(value String, &out String) bool {
+    const size = text.ByteLen(value)
+    const opened = bytes.NewBuilder(size * 2 + 1) else {
+        return false
+    }
+    var builder = opened
+    var index u64 = 0
+    while index < size {
+        const code = texts.ByteAt(value, index)
+        if code < 32 return false
+        if code == 34 || code == 92 {
+            // The builder holds two bytes for every byte of the value.
+            discard builder.WriteByte(92)
+        }
+        // See above.
+        discard builder.WriteByte(code)
+        index += 1
+    }
+    const whole = builder.Finish() else {
+        return false
+    }
+    out = validStart(whole)
+    true
+}
+
+fn requestText(method String, path String, body String) String {
+    method + " " + path + " HTTP/1.0\r\nHost: recovery\r\n" +
+        "Content-Type: application/json\r\nContent-Length: " +
+        format.U64(text.ByteLen(body)) + "\r\n\r\n" + body
+}
+
+fn readAll(descriptor i32, limit u64) String {
+    const opened = bytes.NewBuilder(limit) else {
+        return ""
+    }
+    var builder = opened
+    var total u64 = 0
+    while total < limit {
+        const part = linux.ReadSome(descriptor, limit - total) else {
+            break
+        }
+        const size = lengthOf(part)
+        if size == 0 break
+        // The builder holds `limit` bytes and `size` is at most what is left.
+        discard builder.Write(part)
+        total += size
+    }
+    const whole = builder.Finish() else {
+        return ""
+    }
+    texts.Lossy(whole)
+}
+
+// Makes one HTTP/1.0 request over a Unix socket and returns the body of
+// the answer, at most `limit` bytes of the whole answer read.
+fn request(
+    socket String,
+    method String,
+    path String,
+    body String,
+    limit u64
+) Result<String, String> {
+    const sent = requestText(method, path, body)
+    if text.ByteLen(sent) > 1024 return .Err("request too long")
+    const descriptor = linux.ConnectLocal(socket, 0) else {
+        return .Err("no agent")
+    }
+    match linux.WriteAll(descriptor, bytes.FromText(sent)) {
+        Ok: {}
+        Err(_): {
+            linux.CloseDescriptor(descriptor)
+            return .Err("request not sent")
+        }
+    }
+    const answer = readAll(descriptor, limit)
+    linux.CloseDescriptor(descriptor)
+    const position = text.Find(answer, "\r\n\r\n")
+    match position {
+        None: .Err("no answer")
+        Some(index): .Ok(texts.Slice(answer, index + 4, text.ByteLen(answer)))
+    }
+}

@@ -4,10 +4,12 @@ target linux
 package bootkit 0.1.0 sha256:e534a46f86b5950cb004fb29113c37d8f5acb617dcab245e60254a95c75cc707 path deps/sinty-initramfs/boot
 package download 0.1.1 sha256:2a7e31422dd0624397eae27b3eb96826f61266a691254008a1690c5008d72964 registry foundation
 package ed25519 0.1.0 sha256:1f29c752e3a5fdadafdb484b31cf328d93cda8646c91ea13bdde047998cf1f73 registry foundation
-package linux 0.1.8 sha256:5d19da2bf3a97eb3c18c367865666678a991efc77d320d0c5a2dcb4dab284038 registry foundation
+package linux 0.1.47 sha256:fbf467601626a819371e03d23f59be8d6836ff32996c0eed88f699c1cb352395 registry foundation
+package texts 0.1.10 sha256:97d0feefaf134bf1433d5f47a35e7d445bd59e39d1b589bfd3e10bf91e3e88d3 registry foundation
 edge bootkit ed25519
 edge bootkit linux
 edge download linux
+edge linux texts
 edge sinty.recovery bootkit
 edge sinty.recovery download
 edge sinty.recovery linux

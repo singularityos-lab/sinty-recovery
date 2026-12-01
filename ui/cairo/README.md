@@ -8,10 +8,12 @@ repair. It renders with Cairo through the shared `singularity-loginui` renderer
 
 It drives the same recovery Core as the text UI, over the agent's local API.
 
-The screens, the flows and the API client are Foundation code under `src/`.
-`native/recovery.c` holds only what needs C: the DRM dumb-buffer setup, evdev
-reads, the Cairo and loginui calls, and a buffer for the PIN and the wifi
-password that is zeroed when cleared.
+The screens, the flows, the API client, the choice of card, output, mode and
+CRTC, and the keyboard reading are Foundation code under `src/`.
+`native/recovery.c` holds only calls with no decisions in them: the DRM
+requests whose structures carry pointers, the dumb buffers, the Cairo and
+loginui drawing, and the memory that holds the PIN and the wifi password,
+which is zeroed when cleared.
 
 ```sh
 foundation build . -o sinty-recovery-ui

@@ -1,10 +1,10 @@
-/* The screen, the keyboard and the drawing calls of the recovery UI.
+/* The kernel and library calls of the recovery UI, with no decisions of
+ * their own: the DRM requests whose structures carry pointers, the dumb
+ * buffers wrapped in Cairo surfaces, the loginui drawing calls, and the
+ * memory that holds a typed secret.
  *
- * The display takes a DRM output directly, with no compositor: two dumb
- * buffers, each wrapped in a Cairo surface, shown in turn with SETCRTC. It
- * speaks the kernel interface itself, so it needs no libdrm. Text and
- * rounded shapes are drawn by the shared loginui renderer, as on the
- * greeter and the boot splash. */
+ * It speaks the DRM interface itself, so it needs no libdrm. Which card,
+ * output, mode and CRTC to use is chosen by the Foundation code. */
 
 #define _GNU_SOURCE
 
@@ -13,12 +13,9 @@
 #include <drm/drm_mode.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <linux/input.h>
 #include <loginui.h>
-#include <poll.h>
 #include <stdbool.h>
 #include <stdint.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
@@ -27,7 +24,7 @@
 
 #include "foundation/library.h"
 
-enum { RECOVERY_INPUTS = 16, RECOVERY_INPUT_NODES = 32, RECOVERY_RETRIES = 4 };
+enum { RECOVERY_RETRIES = 4 };
 
 typedef struct {
     uint32_t id;
@@ -47,10 +44,19 @@ typedef struct {
 } recovery_display;
 
 typedef struct {
-    int fds[RECOVERY_INPUTS];
-    short ready[RECOVERY_INPUTS];
-    int count;
-} recovery_input;
+    uint32_t *connectors;
+    uint32_t *crtcs;
+    uint32_t connector_count;
+    uint32_t crtc_count;
+} recovery_resources_list;
+
+typedef struct {
+    uint32_t id;
+    uint32_t encoder;
+    uint32_t connection;
+    uint32_t mode_count;
+    struct drm_mode_modeinfo *modes;
+} recovery_output;
 
 static char *recovery_text_of(const fdn_string *value) {
     char *out = malloc(value->length + 1);
@@ -119,65 +125,98 @@ static bool recovery_resources(int fd, uint32_t **connectors, uint32_t *connecto
     return false;
 }
 
-/* Probes one connector. When it is connected and has modes, keeps its
- * first mode and the CRTC its encoder drives. */
-static bool recovery_connector(recovery_display *display, uint32_t id) {
+/* Reads one connector: whether it is connected, its encoder and its
+ * modes, asking again while their number changes between the two calls.
+ * Returns NULL when the connector cannot be read. */
+void *recovery_drm_output(int32_t fd, uint32_t id) {
     int attempt;
     for (attempt = 0; attempt < RECOVERY_RETRIES; ++attempt) {
         struct drm_mode_get_connector counted = {.connector_id = id};
         struct drm_mode_get_connector listed;
-        struct drm_mode_modeinfo *modes;
+        recovery_output *output;
         uint32_t *properties;
         uint64_t *values;
         uint32_t *encoders;
-        if (recovery_ioctl(display->fd, DRM_IOCTL_MODE_GETCONNECTOR, &counted) != 0) {
-            return false;
+        if (recovery_ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &counted) != 0) {
+            return NULL;
         }
         listed = counted;
-        modes = calloc(counted.count_modes + 1, sizeof(*modes));
+        output = calloc(1, sizeof(*output));
         properties = calloc(counted.count_props + 1, sizeof(uint32_t));
         values = calloc(counted.count_props + 1, sizeof(uint64_t));
         encoders = calloc(counted.count_encoders + 1, sizeof(uint32_t));
-        if (modes == NULL || properties == NULL || values == NULL || encoders == NULL) {
-            free(modes);
+        if (output != NULL) {
+            output->modes = calloc(counted.count_modes + 1, sizeof(*output->modes));
+        }
+        if (output == NULL || output->modes == NULL || properties == NULL || values == NULL ||
+            encoders == NULL) {
+            if (output != NULL) {
+                free(output->modes);
+            }
+            free(output);
             free(properties);
             free(values);
             free(encoders);
-            return false;
+            return NULL;
         }
-        listed.modes_ptr = (uintptr_t)modes;
+        listed.modes_ptr = (uintptr_t)output->modes;
         listed.props_ptr = (uintptr_t)properties;
         listed.prop_values_ptr = (uintptr_t)values;
         listed.encoders_ptr = (uintptr_t)encoders;
-        const int read = recovery_ioctl(display->fd, DRM_IOCTL_MODE_GETCONNECTOR, &listed);
-        const bool complete = read == 0 && listed.count_modes <= counted.count_modes &&
-                              listed.count_props <= counted.count_props &&
-                              listed.count_encoders <= counted.count_encoders;
-        bool chosen = false;
-        if (complete && listed.connection == 1 && listed.count_modes > 0) {
-            display->connector = listed.connector_id;
-            display->mode = modes[0];
-            chosen = true;
-        }
-        free(modes);
+        const int read = recovery_ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &listed);
         free(properties);
         free(values);
         free(encoders);
+        if (read == 0 && listed.count_modes <= counted.count_modes &&
+            listed.count_props <= counted.count_props &&
+            listed.count_encoders <= counted.count_encoders) {
+            output->id = listed.connector_id;
+            output->encoder = listed.encoder_id;
+            output->connection = listed.connection;
+            output->mode_count = listed.count_modes;
+            return output;
+        }
+        free(output->modes);
+        free(output);
         if (read != 0) {
-            return false;
+            return NULL;
         }
-        if (!complete) {
-            continue;
-        }
-        if (chosen && listed.encoder_id != 0) {
-            struct drm_mode_get_encoder encoder = {.encoder_id = listed.encoder_id};
-            if (recovery_ioctl(display->fd, DRM_IOCTL_MODE_GETENCODER, &encoder) == 0) {
-                display->crtc = encoder.crtc_id;
-            }
-        }
-        return chosen;
     }
-    return false;
+    return NULL;
+}
+
+/* Tells whether the connector has a display attached. */
+bool recovery_drm_output_connected(void *output) {
+    return ((recovery_output *)output)->connection == 1;
+}
+
+int32_t recovery_drm_output_modes(void *output) {
+    return (int32_t)((recovery_output *)output)->mode_count;
+}
+
+uint32_t recovery_drm_output_encoder(void *output) {
+    return ((recovery_output *)output)->encoder;
+}
+
+uint32_t recovery_drm_output_id(void *output) {
+    return ((recovery_output *)output)->id;
+}
+
+void recovery_drm_output_free(void *output) {
+    recovery_output *read = output;
+    if (read != NULL) {
+        free(read->modes);
+        free(read);
+    }
+}
+
+/* Returns the CRTC an encoder drives, or 0 when it cannot be read. */
+uint32_t recovery_drm_encoder_crtc(int32_t fd, uint32_t id) {
+    struct drm_mode_get_encoder encoder = {.encoder_id = id};
+    if (recovery_ioctl(fd, DRM_IOCTL_MODE_GETENCODER, &encoder) != 0) {
+        return 0;
+    }
+    return encoder.crtc_id;
 }
 
 static bool recovery_buffer_create(int fd, recovery_buffer *buffer, uint32_t width,
@@ -233,46 +272,77 @@ static void recovery_display_free(recovery_display *display) {
     free(display);
 }
 
-/* Takes the first connected output of the first card that opens and
- * prepares two buffers of its first mode. Returns NULL without one. */
-void *recovery_display_open(void) {
-    static const char *const cards[] = {"/dev/dri/card0", "/dev/dri/card1", "/dev/dri/card2"};
-    recovery_display *display = calloc(1, sizeof(*display));
-    uint32_t *connectors = NULL;
-    uint32_t *crtcs = NULL;
-    uint32_t connector_count = 0;
-    uint32_t crtc_count = 0;
-    uint32_t index;
-    size_t card;
+/* Reads the connectors and CRTCs of a card. Returns NULL when it cannot. */
+void *recovery_drm_resources(int32_t fd) {
+    recovery_resources_list *list = calloc(1, sizeof(*list));
+    if (list == NULL) {
+        return NULL;
+    }
+    if (!recovery_resources(fd, &list->connectors, &list->connector_count, &list->crtcs,
+                            &list->crtc_count)) {
+        free(list);
+        return NULL;
+    }
+    return list;
+}
+
+int32_t recovery_drm_connector_count(void *resources) {
+    return (int32_t)((recovery_resources_list *)resources)->connector_count;
+}
+
+/* Returns connector `index`, or 0 outside the list. */
+uint32_t recovery_drm_connector_at(void *resources, int32_t index) {
+    const recovery_resources_list *list = resources;
+    if (index < 0 || (uint32_t)index >= list->connector_count) {
+        return 0;
+    }
+    return list->connectors[index];
+}
+
+int32_t recovery_drm_crtc_count(void *resources) {
+    return (int32_t)((recovery_resources_list *)resources)->crtc_count;
+}
+
+/* Returns CRTC `index`, or 0 outside the list. */
+uint32_t recovery_drm_crtc_at(void *resources, int32_t index) {
+    const recovery_resources_list *list = resources;
+    if (index < 0 || (uint32_t)index >= list->crtc_count) {
+        return 0;
+    }
+    return list->crtcs[index];
+}
+
+void recovery_drm_resources_free(void *resources) {
+    recovery_resources_list *list = resources;
+    if (list != NULL) {
+        free(list->connectors);
+        free(list->crtcs);
+        free(list);
+    }
+}
+
+/* Prepares two buffers of mode `mode` of an output and shows them through
+ * a CRTC. The display takes the descriptor and closes it when it cannot be
+ * prepared. Returns NULL then. */
+void *recovery_display_create(int32_t fd, uint32_t crtc, void *output, int32_t mode) {
+    const recovery_output *chosen = output;
+    recovery_display *display;
+    if (chosen == NULL || mode < 0 || (uint32_t)mode >= chosen->mode_count) {
+        close(fd);
+        return NULL;
+    }
+    display = calloc(1, sizeof(*display));
     if (display == NULL) {
+        close(fd);
         return NULL;
     }
-    display->fd = -1;
-    for (card = 0; card < sizeof(cards) / sizeof(cards[0]); ++card) {
-        display->fd = open(cards[card], O_RDWR | O_CLOEXEC);
-        if (display->fd >= 0) {
-            break;
-        }
-    }
-    if (display->fd < 0 ||
-        !recovery_resources(display->fd, &connectors, &connector_count, &crtcs, &crtc_count)) {
-        recovery_display_free(display);
-        return NULL;
-    }
-    for (index = 0; index < connector_count; ++index) {
-        if (recovery_connector(display, connectors[index])) {
-            break;
-        }
-    }
-    if (display->connector != 0 && display->crtc == 0 && crtc_count > 0) {
-        display->crtc = crtcs[0];
-    }
-    free(connectors);
-    free(crtcs);
-    if (display->crtc == 0 || display->connector == 0 ||
-        !recovery_buffer_create(display->fd, &display->buffers[0], display->mode.hdisplay,
+    display->fd = fd;
+    display->crtc = crtc;
+    display->connector = chosen->id;
+    display->mode = chosen->modes[mode];
+    if (!recovery_buffer_create(fd, &display->buffers[0], display->mode.hdisplay,
                                 display->mode.vdisplay) ||
-        !recovery_buffer_create(display->fd, &display->buffers[1], display->mode.hdisplay,
+        !recovery_buffer_create(fd, &display->buffers[1], display->mode.hdisplay,
                                 display->mode.vdisplay)) {
         recovery_display_free(display);
         return NULL;
@@ -376,90 +446,18 @@ int32_t recovery_text_height(void *context, const fdn_string *font, const fdn_st
     return height;
 }
 
-/* Opens every event device that can be read, up to sixteen. */
-void *recovery_input_open(void) {
-    recovery_input *input = calloc(1, sizeof(*input));
-    int node;
-    if (input == NULL) {
-        return NULL;
-    }
-    for (node = 0; node < RECOVERY_INPUT_NODES && input->count < RECOVERY_INPUTS; ++node) {
-        char path[64];
-        int fd;
-        snprintf(path, sizeof(path), "/dev/input/event%d", node);
-        fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-        if (fd < 0) {
-            continue;
-        }
-        input->fds[input->count] = fd;
-        input->count += 1;
-    }
-    return input;
-}
-
-/* Waits up to timeout milliseconds for any device to have events and
- * returns the number that have them. */
-int32_t recovery_input_wait(void *input, int32_t timeout) {
-    recovery_input *devices = input;
-    struct pollfd waited[RECOVERY_INPUTS];
-    int count;
-    int index;
-    int result;
-    if (devices == NULL || devices->count <= 0 || devices->count > RECOVERY_INPUTS) {
-        return 0;
-    }
-    count = devices->count;
-    for (index = 0; index < count; ++index) {
-        waited[index].fd = devices->fds[index];
-        waited[index].events = POLLIN;
-        waited[index].revents = 0;
-    }
-    result = poll(waited, (nfds_t)count, timeout);
-    for (index = 0; index < count; ++index) {
-        devices->ready[index] = result > 0 ? waited[index].revents : 0;
-    }
-    return result;
-}
-
-int32_t recovery_input_count(void *input) {
-    return input == NULL ? 0 : ((recovery_input *)input)->count;
-}
-
-bool recovery_input_ready(void *input, int32_t index) {
-    const recovery_input *devices = input;
-    if (devices == NULL || index < 0 || index >= devices->count) {
-        return false;
-    }
-    return (devices->ready[index] & POLLIN) != 0;
-}
-
-/* Reads the next event of a device; false when it has none. */
-bool recovery_input_read(void *input, int32_t index, int32_t *type, int32_t *code,
-                         int32_t *value) {
-    const recovery_input *devices = input;
-    struct input_event event;
-    if (devices == NULL || index < 0 || index >= devices->count) {
-        return false;
-    }
-    if (read(devices->fds[index], &event, sizeof(event)) != (ssize_t)sizeof(event)) {
-        return false;
-    }
-    *type = event.type;
-    *code = event.code;
-    *value = event.value;
-    return true;
-}
-
 typedef struct {
     char *bytes;
-    int32_t length;
     int32_t capacity;
 } recovery_secret;
 
-/* Opens a buffer for a typed secret of at most capacity bytes. Its bytes
- * are zeroed whenever it is cleared. */
+/* Opens memory for a typed secret of at most capacity bytes, all zero. */
 void *recovery_secret_open(int32_t capacity) {
-    recovery_secret *secret = calloc(1, sizeof(*secret));
+    recovery_secret *secret;
+    if (capacity < 0) {
+        return NULL;
+    }
+    secret = calloc(1, sizeof(*secret));
     if (secret == NULL) {
         return NULL;
     }
@@ -472,44 +470,45 @@ void *recovery_secret_open(int32_t capacity) {
     return secret;
 }
 
-bool recovery_secret_push(void *buffer, int32_t value) {
-    recovery_secret *secret = buffer;
-    if (secret->length >= secret->capacity) {
+/* Stores one byte at `index`; false outside the memory. */
+bool recovery_secret_store(void *memory, int32_t index, int32_t value) {
+    recovery_secret *secret = memory;
+    if (secret == NULL || index < 0 || index >= secret->capacity) {
         return false;
     }
-    secret->bytes[secret->length] = (char)value;
-    secret->length += 1;
+    secret->bytes[index] = (char)value;
     return true;
 }
 
-void recovery_secret_pop(void *buffer) {
-    recovery_secret *secret = buffer;
-    if (secret->length > 0) {
-        secret->length -= 1;
-        secret->bytes[secret->length] = 0;
+/* Zeroes the bytes from `index` to the end in a way the compiler keeps. */
+void recovery_secret_wipe(void *memory, int32_t index) {
+    recovery_secret *secret = memory;
+    if (secret == NULL || index < 0 || index > secret->capacity) {
+        return;
     }
+    explicit_bzero(secret->bytes + index, (size_t)(secret->capacity - index) + 1);
 }
 
-int32_t recovery_secret_length(void *buffer) {
-    return ((recovery_secret *)buffer)->length;
-}
-
-void recovery_secret_clear(void *buffer) {
-    recovery_secret *secret = buffer;
-    explicit_bzero(secret->bytes, (size_t)secret->capacity + 1);
-    secret->length = 0;
-}
-
-/* Copies the secret out as a text; only printable ASCII is ever typed in,
- * so the copy is valid UTF-8. */
-fdn_string recovery_secret_text(void *buffer) {
-    const recovery_secret *secret = buffer;
-    char *copy = fdn_alloc((size_t)secret->length + 1);
-    fdn_string result;
-    memcpy(copy, secret->bytes, (size_t)secret->length);
-    copy[secret->length] = 0;
+/* Copies the first `length` bytes out as a text. Only printable ASCII is
+ * ever stored, so the copy is valid UTF-8. */
+fdn_string recovery_secret_text(void *memory, int32_t length) {
+    const recovery_secret *secret = memory;
+    fdn_string result = {0};
+    size_t size = 0;
+    char *copy;
+    if (secret != NULL && length > 0) {
+        size = (size_t)(length < secret->capacity ? length : secret->capacity);
+    }
+    copy = fdn_alloc(size + 1);
+    if (copy == NULL) {
+        return result;
+    }
+    if (size > 0) {
+        memcpy(copy, secret->bytes, size);
+    }
+    copy[size] = 0;
     result.data = copy;
-    result.length = (size_t)secret->length;
+    result.length = size;
     result.owned = 1;
     return result;
 }

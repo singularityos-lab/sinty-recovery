@@ -1,29 +1,10 @@
 package main
 
+import linux
+import std.bytes
+import std.format
 import std.text
 import texts
-
-extern c fn inputOpenNative() *void as recovery_input_open
-
-extern c fn inputWaitNative(
-    input *void,
-    milliseconds i32
-) i32 as recovery_input_wait
-
-extern c fn inputCountNative(input *void) i32 as recovery_input_count
-
-extern c fn inputReadyNative(
-    input *void,
-    index i32
-) bool as recovery_input_ready
-
-extern c fn inputReadNative(
-    input *void,
-    index i32,
-    &kind i32,
-    &code i32,
-    &value i32
-) bool as recovery_input_read
 
 fn noKey() i32 {
     0
@@ -111,20 +92,157 @@ fn keyCharacter(code i32, shifted bool) u64 {
 
 // Reads one device until an event means something; Shift is followed on
 // the way.
-fn readDevice(&app App, input Input, index i32) i32 {
-    var kind i32 = 0
-    var code i32 = 0
-    var value i32 = 0
-    while input.read(index, &kind, &code, &value) {
-        if kind != 1 continue
-        if code == 42 || code == 54 {
-            app.shiftHeld = value != 0
+// The keyboards and other event devices open for reading.
+struct Input {
+    poller own linux.Poller
+    devices [16]i32
+    count i32
+}
+
+fn noDevices() [16]i32 {
+    [-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1]
+}
+
+// Returns an input that watches no device yet.
+fn newInput() Option<own Input> {
+    const poller = linux.NewPoller() else {
+        return .None
+    }
+    .Some(own Input { poller = poller devices = noDevices() count = 0 })
+}
+
+// Opens every event device that can be read, up to sixteen of the first
+// thirty-two.
+fn openInput() Option<own Input> {
+    match newInput() {
+        Some(created): {
+            var input = created
+            var node = 0
+            while node < 32 && input.count < 16 {
+                const path = "/dev/input/event" + format.I32(node)
+                match linux.OpenFile(path, 2048, 0) {
+                    Ok(device): watchDevice(&input, device)
+                    Err(_): {}
+                }
+                node += 1
+            }
+            .Some(input)
+        }
+        None: .None
+    }
+}
+
+fn watchDevice(&input Input, device i32) void {
+    const token = u64.From(input.count) else {
+        linux.CloseDescriptor(device)
+        return
+    }
+    const slot = usize.From(input.count) else {
+        linux.CloseDescriptor(device)
+        return
+    }
+    match input.poller.Watch(device, token) {
+        Ok: {
+            input.devices[slot] = device
+            input.count += 1
+        }
+        Err(_): linux.CloseDescriptor(device)
+    }
+}
+
+// Stops watching a device that ended, so it does not wake every wait.
+fn dropDevice(&input Input, index i32) void {
+    const slot = usize.From(index) else {
+        return
+    }
+    const device = input.devices[slot]
+    if device < 0 return
+    // The descriptor is closed next, which ends the watch either way.
+    discard input.poller.Forget(device)
+    linux.CloseDescriptor(device)
+    input.devices[slot] = -1
+}
+
+// A kernel input event: its type, code and value.
+struct keyRecord {
+    kind i32
+    code i32
+    value i32
+}
+
+fn wordAt(record bytes.Bytes, at u64) u64 {
+    const low = record.At(at) else {
+        return 0
+    }
+    const high = record.At(at + 1) else {
+        return 0
+    }
+    low + high * 256
+}
+
+// Reads one event of a device. A struct input_event is 24 bytes on the
+// 64-bit targets: the time, then type and code as 16-bit and value as
+// 32-bit little-endian numbers.
+fn readRecord(&input Input, index i32) Option<keyRecord> {
+    const slot = usize.From(index) else {
+        return .None
+    }
+    const device = input.devices[slot]
+    if device < 0 return .None
+    const read = linux.ReadSome(device, 24) else problem {
+        if !linux.NothingYet(problem) {
+            dropDevice(&input, index)
+        }
+        return .None
+    }
+    const size = read.Len() else {
+        return .None
+    }
+    if size != 24 {
+        if size == 0 {
+            dropDevice(&input, index)
+        }
+        return .None
+    }
+    const kind = i32.From(wordAt(read, 16)) else {
+        return .None
+    }
+    const code = i32.From(wordAt(read, 18)) else {
+        return .None
+    }
+    const value = i64.From(wordAt(read, 20) + wordAt(read, 22) * 65536) else {
+        return .None
+    }
+    var signed = value
+    if signed >= 2147483648 {
+        signed -= 4294967296
+    }
+    const narrowed = i32.From(signed) else {
+        return .None
+    }
+    .Some(keyRecord { kind = kind code = code value = narrowed })
+}
+
+fn readDevice(&app App, &input Input, index i32) i32 {
+    while true {
+        var record = keyRecord { kind = 0 code = 0 value = 0 }
+        match readRecord(&input, index) {
+            Some(read): {
+                record = read
+            }
+            None: {
+                return noKey()
+            }
+        }
+        if record.kind != 1 continue
+        if record.code == 42 || record.code == 54 {
+            app.shiftHeld = record.value != 0
             continue
         }
-        if value != 1 && value != 2 continue
-        const event = keyEvent(code)
+        if record.value != 1 && record.value != 2 continue
+        const event = keyEvent(record.code)
         if event != noKey() return event
-        const typed = keyCharacter(code, app.shiftHeld)
+        const typed = keyCharacter(record.code, app.shiftHeld)
         if typed != 0 {
             app.typed = typed
             return characterKey()
@@ -133,66 +251,30 @@ fn readDevice(&app App, input Input, index i32) i32 {
     noKey()
 }
 
-// Waits up to `milliseconds` milliseconds and returns the first key that means
-// something, or nothing.
-fn pollKeys(&app App, input Input, milliseconds i32) i32 {
-    if input.wait(milliseconds) <= 0 return noKey()
-    const count = input.count()
-    var index i32 = 0
-    while index < count {
-        if input.ready(index) {
-            const event = readDevice(&app, input, index)
+// Waits up to `milliseconds` milliseconds and returns the first key that
+// means something, or nothing. Devices that are ready together are all
+// read before giving up.
+fn pollKeys(&app App, &input Input, milliseconds i32) i32 {
+    var wait = i64.From(milliseconds)
+    var turns = 0
+    while turns <= input.count {
+        const ready = input.poller.Wait(wait) else {
+            return noKey()
+        }
+        if ready.TimedOut return noKey()
+        const index = i32.From(ready.Token) else {
+            return noKey()
+        }
+        if index < 0 || index >= input.count return noKey()
+        if ready.Closed {
+            dropDevice(&input, index)
+        }
+        if !ready.Closed {
+            const event = readDevice(&app, &input, index)
             if event != noKey() return event
         }
-        index += 1
+        wait = 0
+        turns += 1
     }
     noKey()
-}
-
-// The keyboards and other event devices open for reading.
-struct Input {
-    handle *void
-
-    fn wait(self, milliseconds i32) i32 {
-        var ready i32 = 0
-        // SAFETY: the handle comes from openInput and is never freed.
-        unsafe {
-            ready = inputWaitNative(self.handle, milliseconds)
-        }
-        ready
-    }
-
-    fn count(self) i32 {
-        var devices i32 = 0
-        // SAFETY: the handle comes from openInput and is never freed.
-        unsafe {
-            devices = inputCountNative(self.handle)
-        }
-        devices
-    }
-
-    fn ready(self, index i32) bool {
-        var found = false
-        // SAFETY: the handle is live and `index` is below its device count.
-        unsafe {
-            found = inputReadyNative(self.handle, index)
-        }
-        found
-    }
-
-    fn read(self, index i32, &kind i32, &code i32, &value i32) bool {
-        var found = false
-        // SAFETY: the handle is live and `index` is below its device count.
-        unsafe {
-            found = inputReadNative(self.handle, index, &kind, &code, &value)
-        }
-        found
-    }
-}
-
-fn openInput() Input {
-    // SAFETY: opening takes no pointer and returns a handle or null.
-    unsafe {
-        return Input { handle = inputOpenNative() }
-    }
 }

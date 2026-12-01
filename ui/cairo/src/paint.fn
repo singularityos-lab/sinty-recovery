@@ -1,22 +1,5 @@
 package main
 
-extern c fn displayOpenNative() *void as recovery_display_open
-
-extern c fn displayWidthNative(display *void) i32 as recovery_display_width
-
-extern c fn displayHeightNative(display *void) i32 as recovery_display_height
-
-extern c fn displayBeginNative(
-    display *void,
-    index i32
-) *void as recovery_display_begin
-
-extern c fn displayShowNative(
-    display *void,
-    context *void,
-    index i32
-) void as recovery_display_show
-
 extern c fn canvasOpenNative(
     width i32,
     height i32
@@ -254,118 +237,85 @@ struct Painter {
 
 extern c fn secretOpenNative(capacity i32) *void as recovery_secret_open
 
-extern c fn secretPushNative(
+extern c fn secretStoreNative(
     secret *void,
+    index i32,
     value i32
-) bool as recovery_secret_push
+) bool as recovery_secret_store
 
-extern c fn secretPopNative(secret *void) void as recovery_secret_pop
+extern c fn secretWipeNative(
+    secret *void,
+    index i32
+) void as recovery_secret_wipe
 
-extern c fn secretLengthNative(secret *void) i32 as recovery_secret_length
-
-extern c fn secretClearNative(secret *void) void as recovery_secret_clear
-
-extern c fn secretTextNative(secret *void) String as recovery_secret_text
+extern c fn secretTextNative(
+    secret *void,
+    length i32
+) String as recovery_secret_text
 
 // A typed secret kept outside managed memory, so that clearing it zeroes
 // every byte it held.
 struct Secret {
     handle *void
+    stored i32
+    capacity i32
 
-    fn push(self, value u64) void {
-        const code = i32.From(value) else {
+    // Adds one typed byte; a full secret keeps what it has, as the entry
+    // field does.
+    fn push(&self, code u64) void {
+        if self.stored >= self.capacity return
+        const value = i32.From(code) else {
             return
         }
+        var kept = false
         // SAFETY: the handle comes from newSecret and is never freed.
         unsafe {
-            // A full buffer keeps what it has, as the entry field does.
-            discard secretPushNative(self.handle, code)
+            kept = secretStoreNative(self.handle, self.stored, value)
+        }
+        if kept {
+            self.stored += 1
         }
     }
 
-    fn pop(self) void {
+    fn pop(&self) void {
+        if self.stored == 0 return
+        self.stored -= 1
         // SAFETY: the handle comes from newSecret and is never freed.
         unsafe {
-            secretPopNative(self.handle)
+            secretWipeNative(self.handle, self.stored)
         }
     }
 
     fn length(self) i32 {
-        var out i32 = 0
-        // SAFETY: the handle comes from newSecret and is never freed.
-        unsafe {
-            out = secretLengthNative(self.handle)
-        }
-        out
+        self.stored
     }
 
-    fn clear(self) void {
+    fn clear(&self) void {
         // SAFETY: the handle comes from newSecret and is never freed.
         unsafe {
-            secretClearNative(self.handle)
+            secretWipeNative(self.handle, 0)
         }
+        self.stored = 0
     }
 
     fn reveal(self) String {
-        var out String = ""
+        var out = ""
         // SAFETY: the handle comes from newSecret and is never freed.
         unsafe {
-            out = secretTextNative(self.handle)
+            out = secretTextNative(self.handle, self.stored)
         }
         out
     }
 }
 
 fn newSecret(capacity i32) Secret {
-    // SAFETY: opening takes no pointer and returns a buffer or null.
+    // SAFETY: opening takes no pointer and returns the memory or null.
     unsafe {
-        return Secret { handle = secretOpenNative(capacity) }
-    }
-}
-
-// A screen taken over with DRM.
-struct Display {
-    handle *void
-
-    fn width(self) f64 {
-        var size i32 = 0
-        // SAFETY: the handle comes from openDisplay and is never freed.
-        unsafe {
-            size = displayWidthNative(self.handle)
+        return Secret {
+            handle = secretOpenNative(capacity)
+            stored = 0
+            capacity = capacity
         }
-        f64.From(size)
-    }
-
-    fn height(self) f64 {
-        var size i32 = 0
-        // SAFETY: the handle comes from openDisplay and is never freed.
-        unsafe {
-            size = displayHeightNative(self.handle)
-        }
-        f64.From(size)
-    }
-
-    // Draws a frame into buffer `index` and shows it.
-    fn show(self, app App, index i32) void {
-        // SAFETY: the display is live and show releases the context.
-        unsafe {
-            const painter = Painter {
-                context = displayBeginNative(self.handle, index)
-                width = app.width
-                height = app.height
-            }
-            render(painter, app)
-            displayShowNative(self.handle, painter.context, index)
-        }
-    }
-}
-
-fn openDisplay() Option<Display> {
-    // SAFETY: opening takes no pointer and returns a display or null.
-    unsafe {
-        const display = Display { handle = displayOpenNative() }
-        if isNull(display.handle) return .None
-        return .Some(display)
     }
 }
 

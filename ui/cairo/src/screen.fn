@@ -1,0 +1,211 @@
+package main
+
+import linux
+import std.format
+
+extern c fn resourcesNative(card i32) *void as recovery_drm_resources
+
+extern c fn connectorCountNative(
+    resources *void
+) i32 as recovery_drm_connector_count
+
+extern c fn connectorAtNative(
+    resources *void,
+    index i32
+) u32 as recovery_drm_connector_at
+
+extern c fn crtcCountNative(resources *void) i32 as recovery_drm_crtc_count
+
+extern c fn crtcAtNative(resources *void, index i32) u32 as recovery_drm_crtc_at
+
+extern c fn resourcesFreeNative(
+    resources *void
+) void as recovery_drm_resources_free
+
+extern c fn outputNative(card i32, connector u32) *void as recovery_drm_output
+
+extern c fn outputConnectedNative(
+    output *void
+) bool as recovery_drm_output_connected
+
+extern c fn outputModesNative(output *void) i32 as recovery_drm_output_modes
+
+extern c fn outputEncoderNative(
+    output *void
+) u32 as recovery_drm_output_encoder
+
+extern c fn outputFreeNative(output *void) void as recovery_drm_output_free
+
+extern c fn encoderCrtcNative(
+    card i32,
+    encoder u32
+) u32 as recovery_drm_encoder_crtc
+
+extern c fn displayCreateNative(
+    card i32,
+    crtc u32,
+    output *void,
+    mode i32
+) *void as recovery_display_create
+
+extern c fn displayWidthNative(display *void) i32 as recovery_display_width
+
+extern c fn displayHeightNative(display *void) i32 as recovery_display_height
+
+extern c fn displayBeginNative(
+    display *void,
+    index i32
+) *void as recovery_display_begin
+
+extern c fn displayShowNative(
+    display *void,
+    context *void,
+    index i32
+) void as recovery_display_show
+
+// A screen taken over with DRM.
+struct Display {
+    handle *void
+
+    fn width(self) f64 {
+        var size i32 = 0
+        // SAFETY: the handle comes from openDisplay and is never freed.
+        unsafe {
+            size = displayWidthNative(self.handle)
+        }
+        f64.From(size)
+    }
+
+    fn height(self) f64 {
+        var size i32 = 0
+        // SAFETY: the handle comes from openDisplay and is never freed.
+        unsafe {
+            size = displayHeightNative(self.handle)
+        }
+        f64.From(size)
+    }
+
+    // Draws a frame into buffer `index` and shows it.
+    fn show(self, app App, index i32) void {
+        // SAFETY: the display is live and show releases the context.
+        unsafe {
+            const painter = Painter {
+                context = displayBeginNative(self.handle, index)
+                width = app.width
+                height = app.height
+            }
+            render(painter, app)
+            displayShowNative(self.handle, painter.context, index)
+        }
+    }
+}
+
+// The output chosen on a card, and the CRTC to show it through.
+struct chosenOutput {
+    output *void
+    crtc u32
+}
+
+// Opens the first DRM card that opens, read and written.
+fn openCard() Option<i32> {
+    var index = 0
+    while index < 3 {
+        const path = "/dev/dri/card" + format.I32(index)
+        match linux.OpenFile(path, 2, 0) {
+            Ok(card): {
+                return .Some(card)
+            }
+            Err(_): {}
+        }
+        index += 1
+    }
+    .None
+}
+
+// Reads a connector and keeps it when a display is attached and it has a
+// mode; the CRTC is the one its encoder drives, or 0 when unknown.
+fn connectedOutput(card i32, connector u32) Option<chosenOutput> {
+    // SAFETY: the card is open; the output is freed unless it is returned.
+    unsafe {
+        const output = outputNative(card, connector)
+        if isNull(output) return .None
+        if !outputConnectedNative(output) || outputModesNative(output) <= 0 {
+            outputFreeNative(output)
+            return .None
+        }
+        var crtc u32 = 0
+        const encoder = outputEncoderNative(output)
+        if encoder != 0 {
+            crtc = encoderCrtcNative(card, encoder)
+        }
+        return .Some(chosenOutput { output = output crtc = crtc })
+    }
+    .None
+}
+
+// Takes the first connected output of a card, falling back to its first
+// CRTC when the output's encoder drives none.
+fn chooseOutput(card i32) Option<chosenOutput> {
+    // SAFETY: the card is open; the resources are freed before returning.
+    unsafe {
+        const resources = resourcesNative(card)
+        if isNull(resources) return .None
+        const count = connectorCountNative(resources)
+        var index = 0
+        while index < count {
+            const connector = connectorAtNative(resources, index)
+            match connectedOutput(card, connector) {
+                Some(found): {
+                    var chosen = found
+                    if chosen.crtc == 0 && crtcCountNative(resources) > 0 {
+                        chosen.crtc = crtcAtNative(resources, 0)
+                    }
+                    resourcesFreeNative(resources)
+                    return .Some(chosen)
+                }
+                None: {}
+            }
+            index += 1
+        }
+        resourcesFreeNative(resources)
+        return .None
+    }
+    .None
+}
+
+// Takes the first connected output of the first card that opens and
+// prepares two buffers of its first mode.
+fn openDisplay() Option<Display> {
+    match openCard() {
+        Some(card): displayOn(card)
+        None: .None
+    }
+}
+
+fn displayOn(card i32) Option<Display> {
+    match chooseOutput(card) {
+        Some(chosen): showOn(card, chosen)
+        None: {
+            linux.CloseDescriptor(card)
+            .None
+        }
+    }
+}
+
+fn showOn(card i32, chosen chosenOutput) Option<Display> {
+    // SAFETY: the display takes the open card; the output is freed after.
+    unsafe {
+        if chosen.crtc == 0 {
+            outputFreeNative(chosen.output)
+            linux.CloseDescriptor(card)
+            return .None
+        }
+        const display = Display {
+            handle = displayCreateNative(card, chosen.crtc, chosen.output, 0)
+        }
+        outputFreeNative(chosen.output)
+        if isNull(display.handle) return .None
+        return .Some(display)
+    }
+    .None
+}

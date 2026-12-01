@@ -402,18 +402,20 @@ void *recovery_input_open(void) {
 int32_t recovery_input_wait(void *input, int32_t timeout) {
     recovery_input *devices = input;
     struct pollfd waited[RECOVERY_INPUTS];
+    int count;
     int index;
     int result;
-    if (devices == NULL) {
+    if (devices == NULL || devices->count <= 0 || devices->count > RECOVERY_INPUTS) {
         return 0;
     }
-    for (index = 0; index < devices->count; ++index) {
+    count = devices->count;
+    for (index = 0; index < count; ++index) {
         waited[index].fd = devices->fds[index];
         waited[index].events = POLLIN;
         waited[index].revents = 0;
     }
-    result = poll(waited, (nfds_t)devices->count, timeout);
-    for (index = 0; index < devices->count; ++index) {
+    result = poll(waited, (nfds_t)count, timeout);
+    for (index = 0; index < count; ++index) {
         devices->ready[index] = result > 0 ? waited[index].revents : 0;
     }
     return result;
@@ -425,6 +427,9 @@ int32_t recovery_input_count(void *input) {
 
 bool recovery_input_ready(void *input, int32_t index) {
     const recovery_input *devices = input;
+    if (devices == NULL || index < 0 || index >= devices->count) {
+        return false;
+    }
     return (devices->ready[index] & POLLIN) != 0;
 }
 
@@ -433,6 +438,9 @@ bool recovery_input_read(void *input, int32_t index, int32_t *type, int32_t *cod
                          int32_t *value) {
     const recovery_input *devices = input;
     struct input_event event;
+    if (devices == NULL || index < 0 || index >= devices->count) {
+        return false;
+    }
     if (read(devices->fds[index], &event, sizeof(event)) != (ssize_t)sizeof(event)) {
         return false;
     }

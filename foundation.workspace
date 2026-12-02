@@ -1,0 +1,4 @@
+format foundation.workspace/v1
+member atom-recovery atom-recovery
+member sinty-pind sinty-pind
+member sinty-recovery-ui sinty-recovery-ui

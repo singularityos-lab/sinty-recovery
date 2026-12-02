@@ -1,24 +1,21 @@
 FOUNDATION ?= foundation
 FOUNDATIONC ?= foundationc
+OUT ?= build
 
 .PHONY: all build test check clean
 
 all: build
 
 build:
-	$(FOUNDATION) build . -o atom-recovery
-	$(FOUNDATION) build pind -o sinty-pind
-	$(FOUNDATION) build ui/cairo -o sinty-recovery-ui
+	$(FOUNDATION) build . -o $(OUT)
 
 test:
 	$(FOUNDATION) test .
-	$(FOUNDATION) test ui/cairo
 
 check:
-	$(FOUNDATIONC) format --check .
-	$(FOUNDATIONC) lint .
-	cd pind && $(FOUNDATIONC) format --check . && $(FOUNDATIONC) lint .
-	cd ui/cairo && $(FOUNDATIONC) format --check . && $(FOUNDATIONC) lint .
+	$(FOUNDATIONC) format --check atom-recovery && $(FOUNDATIONC) lint atom-recovery
+	$(FOUNDATIONC) format --check sinty-pind && $(FOUNDATIONC) lint sinty-pind
+	$(FOUNDATIONC) format --check sinty-recovery-ui && $(FOUNDATIONC) lint sinty-recovery-ui
 
 clean:
-	rm -f atom-recovery sinty-pind sinty-recovery-ui
+	rm -rf $(OUT)

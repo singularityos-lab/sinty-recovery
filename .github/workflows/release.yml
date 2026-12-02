@@ -19,7 +19,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: mirkobrombin/foundation-build
-          ref: 0fd6359029b003fbd5eed9bca313c0f1a416a6f6
+          ref: bccea987354b75b7fd29a14f258755be57ef6676
           path: foundation-build
       - name: Build
         run: |
@@ -27,8 +27,8 @@ jobs:
           foundationc build foundation-build -o "$RUNNER_TEMP/foundation"
           rm -rf foundation-build
           mkdir dist
-          "$RUNNER_TEMP/foundation" build . -o dist/atom-recovery
-          "$RUNNER_TEMP/foundation" build pind -o dist/sinty-pind
+          "$RUNNER_TEMP/foundation" build atom-recovery -o dist/atom-recovery
+          "$RUNNER_TEMP/foundation" build sinty-pind -o dist/sinty-pind
           tar -C dist -czf "atom-recovery-${GITHUB_REF_NAME}-x86_64.tar.gz" atom-recovery sinty-pind
       - uses: softprops/action-gh-release@v2
         with:

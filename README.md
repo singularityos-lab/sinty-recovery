@@ -20,7 +20,7 @@ one, with no desktop and no ethernet.
 
 ```sh
 git submodule update --init deps/sinty-initramfs
-make build            # ./atom-recovery, ./sinty-pind and ./sinty-recovery-ui
+make build            # build/atom-recovery, build/sinty-pind and build/sinty-recovery-ui
 make test
 make check            # format and lint
 ```

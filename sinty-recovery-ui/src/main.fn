@@ -191,7 +191,7 @@ fn refreshShown(&app App) void {
 
 fn run(&app App) i32 {
     match openDisplay() {
-        Some(display): runOn(&app, display)
+        Some(display): runOn(&app, $display)
         None: {
             complain("no DRM output (RECOVERY_PNG=<directory> for a preview)")
             0
@@ -199,9 +199,9 @@ fn run(&app App) i32 {
     }
 }
 
-fn runOn(&app App, display Display) i32 {
+fn runOn(&app App, $display own Display) i32 {
     match openInput() {
-        Some(input): loop(&app, display, $input)
+        Some(input): loop(&app, $display, $input)
         None: {
             complain("the input devices cannot be watched")
             1
@@ -209,7 +209,7 @@ fn runOn(&app App, display Display) i32 {
     }
 }
 
-fn loop(&app App, display Display, $opened own Input) i32 {
+fn loop(&app App, $display own Display, $opened own Input) i32 {
     var input = opened
     app.width = display.width()
     app.height = display.height()

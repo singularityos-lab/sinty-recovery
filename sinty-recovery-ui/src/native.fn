@@ -1,0 +1,137 @@
+package main
+
+import std.bytes
+
+extern c fn cairoCreate(surface *void) *void as cairo_create
+
+extern c fn cairoDestroy(context *void) void as cairo_destroy
+
+extern c fn cairoTarget(context *void) *void as cairo_get_target
+
+extern c fn cairoImage(
+    format i32,
+    width i32,
+    height i32
+) *void as cairo_image_surface_create
+
+extern c fn cairoImageOver(
+    pixels *u8,
+    format i32,
+    width i32,
+    height i32,
+    stride i32
+) *void as cairo_image_surface_create_for_data
+
+extern c fn cairoSurfaceReference(
+    surface *void
+) *void as cairo_surface_reference
+
+extern c fn cairoSurfaceDestroy(surface *void) void as cairo_surface_destroy
+
+extern c fn cairoSurfaceFlush(surface *void) void as cairo_surface_flush
+
+extern c fn cairoWritePng(
+    surface *void,
+    path *const u8
+) i32 as cairo_surface_write_to_png
+
+extern c fn cairoSourceRgb(
+    context *void,
+    red f64,
+    green f64,
+    blue f64
+) void as cairo_set_source_rgb
+
+extern c fn cairoSourceRgba(
+    context *void,
+    red f64,
+    green f64,
+    blue f64,
+    alpha f64
+) void as cairo_set_source_rgba
+
+extern c fn cairoPaint(context *void) void as cairo_paint
+
+extern c fn cairoFill(context *void) void as cairo_fill
+
+extern c fn cairoStroke(context *void) void as cairo_stroke
+
+extern c fn cairoLineWidth(
+    context *void,
+    width f64
+) void as cairo_set_line_width
+
+extern c fn roundedRect(
+    context *void,
+    x f64,
+    y f64,
+    width f64,
+    height f64,
+    radius f64
+) void as loginui_rounded_rect
+
+extern c fn loginText(
+    context *void,
+    font *const u8,
+    value *const u8,
+    x f64,
+    y f64,
+    align i32,
+    red f64,
+    green f64,
+    blue f64
+) void as loginui_text
+
+extern c fn loginTextSize(
+    context *void,
+    font *const u8,
+    value *const u8,
+    width *i32,
+    height *i32
+) void as loginui_text_size
+
+extern c fn zeroedMemory(count usize, size usize) *void as calloc
+
+extern c fn releaseMemory(memory *void) void as free
+
+extern c fn eraseMemory(memory *void, size usize) void as explicit_bzero
+
+// Cairo's CAIRO_FORMAT_RGB24, the layout of a 32-bit XRGB dumb buffer.
+fn rgb24() i32 {
+    1
+}
+
+fn allocate(size u64) *u8 {
+    const wanted u64 = if size == 0 { 1 } else { size }
+    // SAFETY: null from calloc is refused before use.
+    unsafe {
+        const memory = pointerCast<*u8>(zeroedMemory(usize.From(wanted), 1))
+        if isNull(memory) {
+            panic("out of memory")
+        }
+        return memory
+    }
+}
+
+fn release(memory *u8) void {
+    // SAFETY: the memory came from `allocate`, or is null, which free ignores.
+    unsafe {
+        releaseMemory(pointerCast<*void>(memory))
+    }
+}
+
+// Returns a copy of the bytes of `words` followed by a NUL, for `release`.
+fn toC(words String) *u8 {
+    const data = bytes.FromText(words)
+    const size = data.Len() else {
+        panic("text length out of range")
+    }
+    const copy = allocate(size + 1)
+    if size > 0 {
+        match data.CopyToRaw(copy, size) {
+            Ok: {}
+            Err(_): panic("text copy failed")
+        }
+    }
+    copy
+}

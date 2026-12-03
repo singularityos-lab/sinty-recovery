@@ -1,108 +1,81 @@
 package main
 
+import drm
 import linux
 import std.format
 
-extern c fn resourcesNative(card i32) *void as recovery_drm_resources
+// A buffer of the screen with the Cairo surface that draws into it.
+struct frame {
+    buffer own drm.DumbBuffer
+    surface *void
 
-extern c fn connectorCountNative(
-    resources *void
-) i32 as recovery_drm_connector_count
+    fn drop(&self) void {
+        // SAFETY: the surface was made over this buffer and is freed once.
+        unsafe {
+            cairoSurfaceDestroy(self.surface)
+        }
+    }
+}
 
-extern c fn connectorAtNative(
-    resources *void,
-    index i32
-) u32 as recovery_drm_connector_at
-
-extern c fn crtcCountNative(resources *void) i32 as recovery_drm_crtc_count
-
-extern c fn crtcAtNative(resources *void, index i32) u32 as recovery_drm_crtc_at
-
-extern c fn resourcesFreeNative(
-    resources *void
-) void as recovery_drm_resources_free
-
-extern c fn outputNative(card i32, connector u32) *void as recovery_drm_output
-
-extern c fn outputConnectedNative(
-    output *void
-) bool as recovery_drm_output_connected
-
-extern c fn outputModesNative(output *void) i32 as recovery_drm_output_modes
-
-extern c fn outputEncoderNative(
-    output *void
-) u32 as recovery_drm_output_encoder
-
-extern c fn outputFreeNative(output *void) void as recovery_drm_output_free
-
-extern c fn encoderCrtcNative(
-    card i32,
-    encoder u32
-) u32 as recovery_drm_encoder_crtc
-
-extern c fn displayCreateNative(
-    card i32,
-    crtc u32,
-    output *void,
-    mode i32
-) *void as recovery_display_create
-
-extern c fn displayWidthNative(display *void) i32 as recovery_display_width
-
-extern c fn displayHeightNative(display *void) i32 as recovery_display_height
-
-extern c fn displayBeginNative(
-    display *void,
-    index i32
-) *void as recovery_display_begin
-
-extern c fn displayShowNative(
-    display *void,
-    context *void,
-    index i32
-) void as recovery_display_show
-
-// A screen taken over with DRM.
+// A screen taken over with DRM, drawn into two buffers in turn.
 struct Display {
-    handle *void
+    card i32
+    crtc u32
+    connector u32
+    mode drm.ModeInfo
+    first own frame
+    second own frame
 
     fn width(self) f64 {
-        var size i32 = 0
-        // SAFETY: the handle comes from openDisplay and is never freed.
-        unsafe {
-            size = displayWidthNative(self.handle)
-        }
-        f64.From(size)
+        f64.From(self.mode.Width)
     }
 
     fn height(self) f64 {
-        var size i32 = 0
-        // SAFETY: the handle comes from openDisplay and is never freed.
-        unsafe {
-            size = displayHeightNative(self.handle)
-        }
-        f64.From(size)
+        f64.From(self.mode.Height)
     }
 
     // Draws a frame into buffer `index` and shows it.
     fn show(self, app App, index i32) void {
-        // SAFETY: the display is live and show releases the context.
+        const surface = if index == 0 {
+            self.first.surface
+        } else {
+            self.second.surface
+        }
+        const framebuffer = if index == 0 {
+            self.first.buffer.Framebuffer()
+        } else {
+            self.second.buffer.Framebuffer()
+        }
+        // SAFETY: the surface lives with the display; the context is freed.
         unsafe {
             const painter = Painter {
-                context = displayBeginNative(self.handle, index)
+                context = cairoCreate(surface)
                 width = app.width
                 height = app.height
             }
             render(painter, app)
-            displayShowNative(self.handle, painter.context, index)
+            cairoDestroy(painter.context)
+            cairoSurfaceFlush(surface)
         }
+        // A refused frame leaves the previous one on screen.
+        discard drm.SetCrtc(
+            self.card,
+            self.crtc,
+            self.connector,
+            framebuffer,
+            self.mode
+        )
+    }
+
+    fn drop(&self) void {
+        linux.CloseDescriptor(self.card)
     }
 }
 
 // The output chosen on a card, and the CRTC to show it through.
 struct chosenOutput {
-    output *void
+    connector u32
+    mode drm.ModeInfo
     crtc u32
 }
 
@@ -124,65 +97,61 @@ fn openCard() Option<i32> {
 
 // Reads a connector and keeps it when a display is attached and it has a
 // mode; the CRTC is the one its encoder drives, or 0 when unknown.
-fn connectedOutput(card i32, connector u32) Option<chosenOutput> {
-    // SAFETY: the card is open; the output is freed unless it is returned.
-    unsafe {
-        const output = outputNative(card, connector)
-        if isNull(output) return .None
-        if !outputConnectedNative(output) || outputModesNative(output) <= 0 {
-            outputFreeNative(output)
-            return .None
-        }
-        var crtc u32 = 0
-        const encoder = outputEncoderNative(output)
-        if encoder != 0 {
-            crtc = encoderCrtcNative(card, encoder)
-        }
-        return .Some(chosenOutput { output = output crtc = crtc })
+fn connectedOutput(card i32, id u32) Option<chosenOutput> {
+    const connector = drm.ReadConnector(card, id) else {
+        return .None
     }
-    .None
+    if !connector.Connected() return .None
+    match connector.Mode(0) {
+        Some(mode): {
+            var crtc u32 = 0
+            if connector.Encoder() != 0 {
+                match drm.EncoderCrtc(card, connector.Encoder()) {
+                    Ok(driven): {
+                        crtc = driven
+                    }
+                    Err(_): {}
+                }
+            }
+            .Some(chosenOutput { connector = id mode = mode crtc = crtc })
+        }
+        None: .None
+    }
 }
 
 // Takes the first connected output of a card, falling back to its first
 // CRTC when the output's encoder drives none.
 fn chooseOutput(card i32) Option<chosenOutput> {
-    // SAFETY: the card is open; the resources are freed before returning.
-    unsafe {
-        const resources = resourcesNative(card)
-        if isNull(resources) return .None
-        const count = connectorCountNative(resources)
-        var index = 0
-        while index < count {
-            const connector = connectorAtNative(resources, index)
-            match connectedOutput(card, connector) {
-                Some(found): {
-                    var chosen = found
-                    if chosen.crtc == 0 && crtcCountNative(resources) > 0 {
-                        chosen.crtc = crtcAtNative(resources, 0)
-                    }
-                    resourcesFreeNative(resources)
-                    return .Some(chosen)
-                }
-                None: {}
-            }
-            index += 1
-        }
-        resourcesFreeNative(resources)
+    const resources = drm.ReadResources(card) else {
         return .None
+    }
+    var index u32 = 0
+    while index < resources.ConnectorCount() {
+        match connectedOutput(card, resources.Connector(index)) {
+            Some(found): {
+                var chosen = found
+                if chosen.crtc == 0 {
+                    chosen.crtc = resources.Crtc(0)
+                }
+                return .Some(chosen)
+            }
+            None: {}
+        }
+        index += 1
     }
     .None
 }
 
 // Takes the first connected output of the first card that opens and
 // prepares two buffers of its first mode.
-fn openDisplay() Option<Display> {
+fn openDisplay() Option<own Display> {
     match openCard() {
         Some(card): displayOn(card)
         None: .None
     }
 }
 
-fn displayOn(card i32) Option<Display> {
+fn displayOn(card i32) Option<own Display> {
     match chooseOutput(card) {
         Some(chosen): showOn(card, chosen)
         None: {
@@ -192,20 +161,51 @@ fn displayOn(card i32) Option<Display> {
     }
 }
 
-fn showOn(card i32, chosen chosenOutput) Option<Display> {
-    // SAFETY: the display takes the open card; the output is freed after.
-    unsafe {
-        if chosen.crtc == 0 {
-            outputFreeNative(chosen.output)
-            linux.CloseDescriptor(card)
-            return .None
-        }
-        const display = Display {
-            handle = displayCreateNative(card, chosen.crtc, chosen.output, 0)
-        }
-        outputFreeNative(chosen.output)
-        if isNull(display.handle) return .None
-        return .Some(display)
+// Makes a buffer of the mode's size and a Cairo surface over its pixels.
+fn frameOn(card i32, mode drm.ModeInfo) Result<own frame, i32> {
+    const width = u32.From(mode.Width)
+    const height = u32.From(mode.Height)
+    const buffer = drm.CreateDumb(card, width, height) else {
+        return .Err(12)
     }
-    .None
+    const across = i32.From(mode.Width)
+    const down = i32.From(mode.Height)
+    const stride = i32.From(buffer.Pitch()) else {
+        return .Err(22)
+    }
+    // SAFETY: the pixels live as long as the buffer the frame owns.
+    unsafe {
+        const surface = cairoImageOver(
+            buffer.Pixels(),
+            rgb24(),
+            across,
+            down,
+            stride
+        )
+        return .Ok(own frame { buffer = buffer surface = surface })
+    }
+    .Err(22)
+}
+
+fn showOn(card i32, chosen chosenOutput) Option<own Display> {
+    if chosen.crtc == 0 {
+        linux.CloseDescriptor(card)
+        return .None
+    }
+    const first = frameOn(card, chosen.mode) else {
+        linux.CloseDescriptor(card)
+        return .None
+    }
+    const second = frameOn(card, chosen.mode) else {
+        linux.CloseDescriptor(card)
+        return .None
+    }
+    .Some(own Display {
+        card = card
+        crtc = chosen.crtc
+        connector = chosen.connector
+        mode = chosen.mode
+        first = first
+        second = second
+    })
 }

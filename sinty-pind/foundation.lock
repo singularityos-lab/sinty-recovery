@@ -3,8 +3,8 @@ root sinty.pind 1.0.0
 target linux
 package bootkit 0.1.0 sha256:e534a46f86b5950cb004fb29113c37d8f5acb617dcab245e60254a95c75cc707 path ../deps/sinty-initramfs/boot
 package ed25519 0.1.0 sha256:1f29c752e3a5fdadafdb484b31cf328d93cda8646c91ea13bdde047998cf1f73 registry foundation
-package linux 0.1.47 sha256:fbf467601626a819371e03d23f59be8d6836ff32996c0eed88f699c1cb352395 registry foundation
-package texts 0.1.10 sha256:97d0feefaf134bf1433d5f47a35e7d445bd59e39d1b589bfd3e10bf91e3e88d3 registry foundation
+package linux 0.1.48 sha256:846a42f63bad7f616ca014f0ae6982b6533c4b643cebb2b289f2f0b27afbd05f registry foundation
+package texts 0.1.12 sha256:710e8f7967aab038677ca0b43d8e9c177cdc8e8055352593f8875a2b720a1ee4 registry foundation
 edge bootkit ed25519
 edge bootkit linux
 edge linux texts

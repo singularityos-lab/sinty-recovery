@@ -1,7 +1,7 @@
 format foundation.package/v1
 name sinty.recoveryui
 version 1.0.0
-sdk ^1.1.0
+sdk ^1.2.0
 fcs strict
 source src
 test_source tests
@@ -9,6 +9,6 @@ native_library c
 native_name sinty_recoveryui
 native_link loginui target linux
 native_link cairo target linux
-dependency linux ^0.1.49 registry foundation
+dependency linux ^0.1.48 registry foundation
 dependency texts ^0.1.10 registry foundation
 dependency drm ^0.1.0 registry foundation

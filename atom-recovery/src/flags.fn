@@ -2,11 +2,12 @@ package sinty.recovery
 
 import bootkit
 import std.text
+import texts
 
 // The options given on the command line, by name.
 struct Flags {
-    names bootkit.Names
-    values bootkit.Names
+    names texts.List
+    values texts.List
     // Holds what is wrong with the command line, or is empty.
     Problem String
 
@@ -51,7 +52,7 @@ fn optionName(argument String) String {
 // Reads options written as `-name value`, `-name=value` or with two dashes.
 // Reading stops at the first argument that is not an option.
 fn ParseFlags(args [String]) Flags {
-    var flags = Flags { names = bootkit.NoNames() values = bootkit.NoNames() Problem = "" }
+    var flags = Flags { names = texts.NewList() values = texts.NewList() Problem = "" }
     var index usize = 0
     while index < len(args) {
         const argument = args[index] + ""

@@ -8,6 +8,7 @@ import std.fs
 import std.parse
 import std.text
 import std.time
+import texts
 
 // One account of the computer and where its files are.
 struct Home {
@@ -44,7 +45,7 @@ fn hasParent(path String) bool {
 
 // Reads one line of the account file as a home, or nothing when the line
 // is not a regular account.
-fn homeOf(config Config, line String, opened bootkit.Names) Option<Home> {
+fn homeOf(config Config, line String, opened texts.List) Option<Home> {
     const name = cut(line, ":")
     const password = cut(name.after, ":")
     const user = cut(password.after, ":")
@@ -85,7 +86,7 @@ fn homeJSON(home Home) String {
 }
 
 // Lists the accounts as a JSON array.
-fn homesJSON(config Config, opened bootkit.Names) Result<String, String> {
+fn homesJSON(config Config, opened texts.List) Result<String, String> {
     const content = accounts(config) else reason {
         return .Err(reason)
     }
@@ -109,7 +110,7 @@ fn homesJSON(config Config, opened bootkit.Names) Result<String, String> {
     .Ok(out + "]")
 }
 
-fn findHome(config Config, user i64, opened bootkit.Names) Result<Home, String> {
+fn findHome(config Config, user i64, opened texts.List) Result<Home, String> {
     const content = accounts(config) else reason {
         return .Err(reason)
     }
@@ -213,7 +214,7 @@ fn addHomeKey(directory String, key bytes.Bytes) Result<void, String> {
 // Opens the files of an account with its PIN or recovery code.
 fn unlockHome(
     config Config,
-    opened bootkit.Names,
+    opened texts.List,
     user i64,
     secret String,
     recovery bool
@@ -228,7 +229,7 @@ fn unlockHome(
     addHomeKey(home.Path, key)
 }
 
-fn openHome(config Config, opened bootkit.Names, user i64) Result<Home, String> {
+fn openHome(config Config, opened texts.List, user i64) Result<Home, String> {
     const home = findHome(config, user, opened) else reason {
         return .Err(reason)
     }
@@ -263,7 +264,7 @@ fn copyStamp(seconds u64) String {
 
 // Copies the files of an opened account to the rescue drive and returns
 // where they went.
-fn copyHome(config Config, opened bootkit.Names, user i64) Result<String, String> {
+fn copyHome(config Config, opened texts.List, user i64) Result<String, String> {
     const home = openHome(config, opened, user) else reason {
         return .Err(reason)
     }
@@ -289,7 +290,7 @@ fn copyHome(config Config, opened bootkit.Names, user i64) Result<String, String
 }
 
 // Reads the sealed log with the reader key an opened account holds.
-fn sealedLog(config Config, opened bootkit.Names, user i64) Result<String, String> {
+fn sealedLog(config Config, opened texts.List, user i64) Result<String, String> {
     const home = openHome(config, opened, user) else reason {
         return .Err(reason)
     }

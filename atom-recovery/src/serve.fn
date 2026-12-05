@@ -8,6 +8,7 @@ import std.json
 import std.net
 import std.parse
 import std.text
+import texts
 
 // What the screens of the recovery show about the work in progress.
 struct uiState {
@@ -20,7 +21,7 @@ struct uiState {
     reasonRead bool
     reason Reason
     // Lists the accounts whose files were opened, by user id.
-    opened bootkit.Names
+    opened texts.List
     // Tells that the data partition was checked since the start.
     checked bool
     // Holds the last check of the data partition, for the report.
@@ -31,7 +32,7 @@ fn noCheck() bootkit.Repair {
     bootkit.Repair {
         Device = ""
         Verdict = .Clean
-        Failed = bootkit.NoNames()
+        Failed = texts.NewList()
         Before = ""
         Fix = ""
         After = ""
@@ -677,7 +678,7 @@ task Serve($config Config, $socket String, $group String) Result<void, String> {
         online = false
         reasonRead = false
         reason = Reason { Code = "" Cause = "" }
-        opened = bootkit.NoNames()
+        opened = texts.NewList()
         checked = false
         lastCheck = noCheck()
     }

@@ -5,6 +5,7 @@ import std.format
 import std.fs
 import std.text
 import std.time
+import texts
 
 // What the recovery knows about the computer it repairs.
 struct Config {
@@ -218,7 +219,7 @@ fn repairJob(config Config, pin String, confirm String) JobResult {
 }
 
 fn copyJob(config Config, request CopyRequest) Result<String, String> {
-    var opened = bootkit.NoNames()
+    var opened = texts.NewList()
     if request.Open {
         opened.Append(format.I64(request.User))
     }

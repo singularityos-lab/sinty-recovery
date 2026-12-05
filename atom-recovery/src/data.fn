@@ -5,6 +5,7 @@ import linux
 import std.fs
 import std.text
 import std.time
+import texts
 
 fn copyRepair(repair bootkit.Repair) bootkit.Repair {
     bootkit.Repair {
@@ -37,10 +38,10 @@ fn checkSentence(verdict bootkit.CheckVerdict) String {
 
 // Lists the accounts whose PIN this device can check without their data:
 // one verifier file a user on the ESP.
-fn verifierUsers(config Config) bootkit.Names {
+fn verifierUsers(config Config) texts.List {
     const directory = config.Dirs.ESP + "/state/pin"
     const names = bootkit.ChildNames(directory).Sorted()
-    var users = bootkit.NoNames()
+    var users = texts.NewList()
     var index = 0
     while index < names.Len() {
         const name = names.At(index)

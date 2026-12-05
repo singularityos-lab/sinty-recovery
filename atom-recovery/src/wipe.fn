@@ -4,6 +4,7 @@ import bootkit
 import linux
 import std.fs
 import std.text
+import texts
 
 fn dataMarker() String {
     ".atom-var"
@@ -127,7 +128,7 @@ fn checkLayout(data String) Result<void, String> {
     requireRealDirectory(lib + "/sinty", "key-custody directory", true) else reason {
         return .Err(reason)
     }
-    var artifacts = bootkit.NoNames()
+    var artifacts = texts.NewList()
     artifacts.Append("deployment.json")
     artifacts.Append("rootfs-active.erofs")
     artifacts.Append("rootfs-active.hash")
@@ -215,7 +216,7 @@ fn syncDirectory(path String) Result<void, String> {
 }
 
 // Removes everything in a directory but the names to keep.
-fn removeChildrenExcept(directory String, keep bootkit.Names) Result<void, String> {
+fn removeChildrenExcept(directory String, keep texts.List) Result<void, String> {
     if !isDirectory(directory) return .Err("open " + directory + ": not a directory")
     const names = bootkit.ChildNames(directory)
     var index = 0
@@ -230,8 +231,8 @@ fn removeChildrenExcept(directory String, keep bootkit.Names) Result<void, Strin
     syncDirectory(directory)
 }
 
-fn keeping(names String) bootkit.Names {
-    var out = bootkit.NoNames()
+fn keeping(names String) texts.List {
+    var out = texts.NewList()
     var rest = cut(names, " ")
     while rest.before != "" {
         out.Append(text.Copy(rest.before))

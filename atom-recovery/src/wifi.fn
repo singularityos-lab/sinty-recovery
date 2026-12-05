@@ -9,6 +9,7 @@ import std.fs
 import std.parse
 import std.text
 import std.time
+import texts
 
 // One wireless network a scan found.
 struct Network {
@@ -178,8 +179,8 @@ fn wifiScan(iface String) Result<String, String> {
 }
 
 // Keeps the lines of a result table that describe a network.
-fn networkLines(results String) bootkit.Names {
-    var out = bootkit.NoNames()
+fn networkLines(results String) texts.List {
+    var out = texts.NewList()
     var heading = true
     var rest = cut(results, "\n")
     while rest.before != "" || rest.found {

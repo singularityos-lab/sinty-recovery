@@ -2,13 +2,14 @@
 
 The recovery for Sinty OS: a small, signed, always-present image that survives a
 dead main system (a broken boot, a bad update, on-disk corruption) and lets you
-re-download and reinstall a fresh, signed Sinty over wifi, or repair the current
-one, with no desktop and no ethernet.
+re-download and reinstall a fresh, signed Sinty over a cable or wifi, or repair
+the current one, with no desktop.
 
 ## What it does
 
-- Brings up wifi with no NetworkManager and no compositor: it talks
-  wpa_supplicant's control interface directly and takes its own DHCP lease.
+- Brings up the network with no NetworkManager and no compositor: a plugged
+  cable comes online on its own, and wifi goes through wpa_supplicant's control
+  interface. Both take their own DHCP lease.
 - Reinstall: fetch a signed image from the update URL, verify it end to end with
   the recovery's embedded ROOT key, stage it and point the boot-state at it.
 - Repair: roll back to last_known_good with no network.

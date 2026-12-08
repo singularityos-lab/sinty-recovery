@@ -139,6 +139,6 @@ fn addDefaultRoute(index u64, gateway u64) Result<void, String> {
     const code = routeRequest(24, 1280, request) else reason {
         return .Err(reason)
     }
-    if code == 0 return .Ok
+    if code == 0 || code == 17 return .Ok
     .Err(errnoText(code))
 }

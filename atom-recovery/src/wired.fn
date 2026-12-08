@@ -1,0 +1,173 @@
+package sinty.recovery
+
+import bootkit
+import linux
+import std.bytes
+import std.fs
+import std.text
+import texts
+
+fn netClass() String {
+    "/sys/class/net"
+}
+
+// Builds the request that turns one interface on.
+fn linkUpBody(index u64) Option<own bytes.Bytes> {
+    const opened = newOctetWriter(16)
+    var writer = match opened {
+        None: {
+            return .None
+        }
+        Some(found): found
+    }
+    writer.put(0)
+    writer.put(0)
+    writer.putLittle16(0)
+    writer.putLittle32(index)
+    writer.putLittle32(1)
+    writer.putLittle32(1)
+    writer.finish()
+}
+
+fn setLinkUp(index u64) Result<void, String> {
+    const body = linkUpBody(index)
+    const request = match body {
+        None: {
+            return .Err("out of memory")
+        }
+        Some(found): found
+    }
+    const code = routeRequest(16, 0, request) else reason {
+        return .Err(reason)
+    }
+    if code == 0 return .Ok
+    .Err(errnoText(code))
+}
+
+fn readsOne(path String) bool {
+    const content = fs.ReadTextSync(path, 64) else {
+        return false
+    }
+    bootkit.Trim(content) == "1"
+}
+
+fn present(path String) bool {
+    const found = fs.Exists(path) else {
+        return false
+    }
+    found
+}
+
+// Tells whether an interface takes a cable: an Ethernet link that is
+// neither the loopback nor a wireless card.
+fn isWired(root String, name String) bool {
+    if name == "lo" return false
+    const dir = root + "/" + name
+    if present(dir + "/wireless") || present(dir + "/phy80211") return false
+    readsOne(dir + "/type")
+}
+
+// Lists the interfaces under a class directory that a cable can bring online.
+fn wiredInterfaces(root String) texts.List {
+    var out = texts.NewList()
+    const names = bootkit.ChildNames(root)
+    var index = 0
+    while index < names.Len() {
+        const name = names.At(index)
+        if isWired(root, name) {
+            out.Append($text.Copy(name))
+        }
+        index += 1
+    }
+    out
+}
+
+fn carrierPath(name String) String {
+    netClass() + "/" + name + "/carrier"
+}
+
+fn waitCarrier(name String, tries i32) bool {
+    var left = tries
+    while left > 0 {
+        if readsOne(carrierPath(name)) return true
+        linux.Pause(500)
+        left -= 1
+    }
+    false
+}
+
+// Brings one wired interface online when a cable is in it.
+fn wiredConnectOne(name String, resolver String) Result<void, String> {
+    const found = interfaceNamed(name) else reason {
+        return .Err(reason)
+    }
+    setLinkUp(found.index) else reason {
+        return .Err("link " + name + ": " + reason)
+    }
+    if !waitCarrier(name, 6) return .Err("no cable in " + name)
+    const lease = acquireLease(name) else reason {
+        return .Err(reason)
+    }
+    configureLease(name, lease, resolver) else reason {
+        return .Err(reason)
+    }
+    .Ok
+}
+
+// Brings the first wired interface with a cable online and names it.
+fn wiredConnect(resolver String) Result<String, String> {
+    const names = wiredInterfaces(netClass())
+    if names.Len() == 0 return .Err("no wired interface")
+    var last = ""
+    var index = 0
+    while index < names.Len() {
+        const name = names.At(index)
+        const connected = wiredConnectOne(name, resolver)
+        match connected {
+            Ok: {
+                return .Ok(name)
+            }
+            Err(reason): {
+                last = reason
+            }
+        }
+        index += 1
+    }
+    .Err(last)
+}
+
+fn nextWired() String {
+    const connected = wiredConnect("/etc/resolv.conf")
+    match connected {
+        Ok(name): text.Copy(name)
+        Err(reason): {
+            discard reason
+            ""
+        }
+    }
+}
+
+// Returns the interface that keeps the recovery online by cable, empty when
+// there is none.
+fn wiredState(current String) String {
+    if current == "" return nextWired()
+    if readsOne(carrierPath(current)) return text.Copy(current)
+    ""
+}
+
+// Reports the wired interface that brings the recovery online, or an empty
+// name when its cable goes, for as long as the recovery runs.
+task wiredLoop($online Sender<String>) void {
+    var current = ""
+    while true {
+        const next = wiredState(current)
+        if next != current {
+            current = text.Copy(next)
+            const delivered = online.send($next)
+            delivered else {
+                return
+            }
+        }
+        linux.Pause(3000)
+    }
+}

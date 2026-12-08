@@ -18,6 +18,8 @@ struct uiState {
     progress i32
     message String
     online bool
+    // Names the interface a cable brought online, empty without one.
+    wired String
     reasonRead bool
     reason Reason
     // Lists the accounts whose files were opened, by user id.
@@ -79,7 +81,7 @@ fn statusBody(config Config, &ui uiState) String {
     }
     "{" + field("current", bootkit.QuoteJSON(current)) + "," +
         field("message", bootkit.QuoteJSON(ui.message)) + "," +
-        field("online", format.Bool(ui.online)) + "," +
+        field("online", format.Bool(ui.online || ui.wired != "")) + "," +
         field("progress", format.I32(ui.progress)) + "," +
         field("reason", bootkit.QuoteJSON(ui.reason.Cause)) + "," +
         field("reason_code", bootkit.QuoteJSON(ui.reason.Code)) + "," +
@@ -668,14 +670,17 @@ task Serve($config Config, $socket String, $group String) Result<void, String> {
     const Channel { sender as jobsIn receiver as jobs } = channel<Job>(1)
     const Channel { sender as updatesIn receiver as updates } = channel<jobUpdate>(4)
     const Channel { sender as stopsIn receiver as stops } = channel<i32>(1)
+    const Channel { sender as wiredIn receiver as wired } = channel<String>(1)
     const accepting = spawn acceptLoop($listener, $connectionsIn)
     const working = spawn jobLoop(config.Clone(), $jobs, $updatesIn)
     const stopping = spawn stopLoop($stopsIn)
+    const cabling = spawn wiredLoop($wiredIn)
     var ui = uiState {
         state = 0
         progress = -1
         message = ""
         online = false
+        wired = ""
         reasonRead = false
         reason = Reason { Code = "" Cause = "" }
         opened = texts.NewList()
@@ -723,6 +728,9 @@ task Serve($config Config, $socket String, $group String) Result<void, String> {
                     }
                 }
             }
+            const link = wired.receive(): {
+                ui.wired = link
+            }
             const signal = stops.receive(): {
                 discard signal
                 running = false
@@ -735,6 +743,7 @@ task Serve($config Config, $socket String, $group String) Result<void, String> {
     discard accepting
     discard working
     discard stopping
+    discard cabling
     discard fs.RemoveFile(socket)
     .Ok
 }

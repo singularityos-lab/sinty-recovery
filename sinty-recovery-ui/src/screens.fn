@@ -83,7 +83,7 @@ fn lockLine(app App) String {
 }
 
 fn drawMenu(painter Painter, app App) void {
-    var title = "Not connected. Reinstall needs wifi."
+    var title = "Not connected. Plug in a cable or pick a wifi network."
     if app.status.online {
         title = "Connected. Choose an action."
     }

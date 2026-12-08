@@ -1,0 +1,28 @@
+package sinty.recovery
+
+import texts
+
+test "the link request turns the interface on" {
+    const body = linkUpBody(3)
+    const hex = match body {
+        None: ""
+        Some(found): hexBytes(found)
+    }
+    expect(hex == "00000000030000000100000001000000")
+}
+
+fn listed(names texts.List, wanted String) bool {
+    var index = 0
+    while index < names.Len() {
+        if names.At(index) == wanted return true
+        index += 1
+    }
+    false
+}
+
+test "only Ethernet links without a wireless card take a cable" {
+    const names = wiredInterfaces("tests/testdata/net/class")
+    expect(names.Len() == 2)
+    expect(listed(names, "eth0"))
+    expect(listed(names, "enp3s0"))
+}

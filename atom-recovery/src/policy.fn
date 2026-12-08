@@ -1,0 +1,276 @@
+package sinty.recovery
+
+import bootkit
+import linux
+import std.fs
+import std.parse
+import std.text
+import texts
+
+// Where the install identity and the account database live beneath a root
+// that is empty on a running system.
+struct policyPaths {
+    dataMarker String
+    dataDir String
+    dataID String
+    espRoot String
+    espState String
+    espID String
+    group String
+    passwd String
+}
+
+fn policyPathsUnder(root String) policyPaths {
+    policyPaths {
+        dataMarker = root + "/var/.atom-var"
+        dataDir = root + "/var"
+        dataID = root + "/var/.atom-install-id"
+        espRoot = root + "/boot/efi/EFI/atom"
+        espState = root + "/boot/efi/EFI/atom/state"
+        espID = root + "/boot/efi/EFI/atom/state/install-id"
+        group = root + "/etc/group"
+        passwd = root + "/etc/passwd"
+    }
+}
+
+fn withoutText(value String, part String) String {
+    var rest = cut(value, part)
+    var out = text.Copy(rest.before)
+    while rest.found {
+        rest = cut(rest.after, part)
+        out = out + rest.before
+    }
+    out
+}
+
+// Tells whether a value is an install identity: 32 lowercase hex digits.
+fn validInstallID(value String) bool {
+    text.ByteLen(value) == 32 && lowerHexText(value)
+}
+
+// Reads the install identity kept in a file, empty when the file is absent.
+fn storedInstallID(path String, label String) Result<String, String> {
+    if !present(path) return .Ok("")
+    const content = fs.ReadTextSync(path, 4096) else {
+        return .Err("invalid " + label + " install ID")
+    }
+    const value = withoutText(withoutText(content, "\r"), "\n")
+    if !validInstallID(value) return .Err("invalid " + label + " install ID")
+    .Ok(value)
+}
+
+// Picks the identity both volumes must carry: the one already written, or a
+// fresh one when neither has it yet.
+fn chosenInstallID(data String, esp String, fresh String) Result<String, String> {
+    if data != "" && esp != "" && data != esp {
+        return .Err("installed volume IDs do not match")
+    }
+    if data != "" return .Ok(text.Copy(data))
+    if esp != "" return .Ok(text.Copy(esp))
+    if !validInstallID(fresh) return .Err("could not generate install ID")
+    .Ok(text.Copy(fresh))
+}
+
+fn freshInstallID() String {
+    const uuid = fs.ReadTextSync("/proc/sys/kernel/random/uuid", 64) else {
+        return ""
+    }
+    withoutText(withoutText(uuid, "-"), "\n")
+}
+
+fn writeInstallID(path String, directory String, value String) Result<void, String> {
+    fs.CreateDirectory(directory) else {
+        return .Err("cannot create " + directory)
+    }
+    fs.WriteTextAtomic(path, value + "\n", 64) else {
+        return .Err("cannot write " + path)
+    }
+    linux.ChangeMode(path, 420) else {
+        return .Err("cannot set the mode of " + path)
+    }
+    .Ok
+}
+
+// Gives the data volume and the system partition the same install identity,
+// writing it where it is missing.
+fn settleInstallID(paths policyPaths, fresh String) Result<void, String> {
+    if !present(paths.dataMarker) return .Err("atom-data is not mounted")
+    if !present(paths.espRoot) return .Err("system partition is not mounted")
+    const data = storedInstallID(paths.dataID, "atom-data") else reason {
+        return .Err(reason)
+    }
+    const esp = storedInstallID(paths.espID, "system partition") else reason {
+        return .Err(reason)
+    }
+    const chosen = chosenInstallID(data, esp, fresh) else reason {
+        return .Err(reason)
+    }
+    var changed = false
+    if data == "" {
+        writeInstallID(paths.dataID, paths.dataDir, chosen) else reason {
+            return .Err(reason)
+        }
+        changed = true
+    }
+    if esp == "" {
+        writeInstallID(paths.espID, paths.espState, chosen) else reason {
+            return .Err(reason)
+        }
+        changed = true
+    }
+    if changed {
+        linux.Sync()
+    }
+    .Ok
+}
+
+// One line of the account database.
+struct account {
+    name String
+    uid i64
+    gid i64
+    home String
+    shell String
+}
+
+fn fieldsOf(line String) texts.List {
+    var fields = texts.NewList()
+    var rest = cut(line, ":")
+    fields.Append(text.Copy(rest.before))
+    while rest.found {
+        rest = cut(rest.after, ":")
+        fields.Append(text.Copy(rest.before))
+    }
+    fields
+}
+
+fn parseAccount(line String) Option<account> {
+    const fields = fieldsOf(line)
+    if fields.Len() < 7 return .None
+    const uid = parse.I64(fields.At(2)) else {
+        return .None
+    }
+    const gid = parse.I64(fields.At(3)) else {
+        return .None
+    }
+    .Some(account {
+        name = text.Copy(fields.At(0))
+        uid = uid
+        gid = gid
+        home = text.Copy(fields.At(5))
+        shell = text.Copy(fields.At(6))
+    })
+}
+
+fn listsMember(members String, name String) bool {
+    var rest = cut(members, ",")
+    if rest.before == name return true
+    while rest.found {
+        rest = cut(rest.after, ",")
+        if rest.before == name return true
+    }
+    false
+}
+
+// Tells whether an account belongs to a group, as its primary group or as
+// one of the members the group lists.
+fn inGroup(groups String, user account, wanted String) bool {
+    var rest = cut(groups, "\n")
+    while rest.before != "" || rest.found {
+        const fields = fieldsOf(rest.before)
+        if fields.Len() >= 4 && fields.At(0) == wanted {
+            const primary = parse.I64(fields.At(2)) else {
+                return listsMember(fields.At(3), user.name)
+            }
+            if primary == user.gid || listsMember(fields.At(3), user.name) return true
+        }
+        rest = cut(rest.after, "\n")
+    }
+    false
+}
+
+// Tells whether an account is a person who administers the machine: a login
+// account with a home under /home that is the first user or an administrator.
+fn joinsPolicy(user account, groups String) bool {
+    if user.uid < 1000 || user.uid >= 65534 return false
+    if !text.StartsWith(user.home, "/home/") return false
+    if text.EndsWith(user.shell, "/false") || text.EndsWith(user.shell, "/nologin") return false
+    if user.name == "sinty" return true
+    inGroup(groups, user, "wheel") || inGroup(groups, user, "sudo")
+}
+
+// Lists the accounts that belong in the policy group, in database order.
+fn policyMembers(passwd String, groups String) texts.List {
+    var out = texts.NewList()
+    var rest = cut(passwd, "\n")
+    while rest.before != "" || rest.found {
+        const parsed = parseAccount(rest.before)
+        match parsed {
+            None: {}
+            Some(user): {
+                if joinsPolicy(user, groups) {
+                    out.Append(text.Copy(user.name))
+                }
+            }
+        }
+        rest = cut(rest.after, "\n")
+    }
+    out
+}
+
+fn hasGroup(groups String, name String) bool {
+    var rest = cut(groups, "\n")
+    while rest.before != "" || rest.found {
+        if text.StartsWith(rest.before, name + ":") return true
+        rest = cut(rest.after, "\n")
+    }
+    false
+}
+
+fn runAccountTool(tool String, arguments [String]) Result<void, String> {
+    const program = findProgram(tool)
+    if !isRegular(program) return .Err(tool + ": executable file not found in $PATH")
+    const ran = bootkit.RunWithInput(program, arguments, "")
+    if ran.ExitCode != 0 {
+        return .Err(tool + ": " + bootkit.Trim(ran.Output))
+    }
+    .Ok
+}
+
+fn settlePolicyGroup(paths policyPaths) Result<void, String> {
+    const groups = fs.ReadTextSync(paths.group, 1048576) else {
+        return .Err("cannot read " + paths.group)
+    }
+    if !hasGroup(groups, "sinty-policy") {
+        runAccountTool("groupadd", ["--system", "sinty-policy"]) else reason {
+            return .Err(reason)
+        }
+    }
+    const passwd = fs.ReadTextSync(paths.passwd, 1048576) else {
+        return .Err("cannot read " + paths.passwd)
+    }
+    const current = fs.ReadTextSync(paths.group, 1048576) else {
+        return .Err("cannot read " + paths.group)
+    }
+    const members = policyMembers(passwd, current)
+    var index = 0
+    while index < members.Len() {
+        const member = text.Copy(members.At(index))
+        runAccountTool("usermod", ["-aG", "sinty-policy", member]) else reason {
+            return .Err(reason)
+        }
+        index += 1
+    }
+    .Ok
+}
+
+// Prepares what the recovery service relies on before it serves: the same
+// install identity on the data volume and the system partition, and the
+// sinty-policy group holding every administrator of the machine.
+fn SetupPolicy() Result<void, String> {
+    const paths = policyPathsUnder("")
+    settleInstallID(paths, freshInstallID()) else reason {
+        return .Err(reason)
+    }
+    settlePolicyGroup(paths)
+}

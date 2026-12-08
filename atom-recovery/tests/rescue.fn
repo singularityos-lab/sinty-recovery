@@ -1,0 +1,49 @@
+package sinty.recovery
+
+import bootkit
+
+test "only file systems that live on a device are tried" {
+    const table = "nodev\tsysfs\nnodev\ttmpfs\n\text4\n\tvfat\nnodev\tproc\n\tf2fs\n"
+    const kinds = blockKinds(table)
+    expect(kinds.Len() == 3)
+    expect(kinds.At(0) == "ext4")
+    expect(kinds.At(1) == "vfat")
+    expect(kinds.At(2) == "f2fs")
+}
+
+fn baseConfig() Config {
+    Config {
+        Iface = "wlan0"
+        Record = "/boot/rootfs/deployment.json"
+        DataDir = "/data"
+        ManifestURL = ""
+        RevocationURL = ""
+        RootKeyPath = "/etc/atom/root.pub"
+        LoaderSig = "/usr/lib/atomloops/loader.efi.sig"
+        LoaderImage = "/usr/lib/atomloops/loader.efi"
+        Dirs = bootkit.StageDirs {
+            Rootfs = "/boot/rootfs"
+            ESP = "/boot/efi/EFI/atom"
+            Firmware = ""
+        }
+        BrokenData = ""
+        LocalRelease = ""
+        RescueDir = "/home/sinty/Rescued"
+        KeyTool = "sintykey"
+        Runtime = true
+        OwnerUser = 1000
+    }
+}
+
+test "the rescue serves the computer from the release of the Key" {
+    const config = rescueConfig(baseConfig(), "/run/sinty-rescue/work", "/dev/nvme0n1p2")
+    expect(config.DataDir == "/var")
+    expect(config.Record == "/var/boot/rootfs/deployment.json")
+    expect(config.Dirs.Rootfs == "/var/boot/rootfs")
+    expect(config.Dirs.ESP == "/run/sinty-rescue/work/pc-esp/EFI/atom")
+    expect(config.LocalRelease == "/run/sinty-rescue/work/release")
+    expect(config.RescueDir == "/run/sinty-rescue/work/out")
+    expect(config.BrokenData == "/dev/nvme0n1p2")
+    expect(config.RootKeyPath == "/etc/atom/root.pub")
+    expect(config.KeyTool == "sintykey")
+}

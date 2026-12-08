@@ -34,7 +34,7 @@ fn switchOption(name String) bool {
 fn knownOption(name String) bool {
     const options = " iface wal data-dir manifest-url revocation-url root-pub rootfs-dir " +
         "esp-dir loader-image loader-sig mode socket runtime owner-uid socket-group " +
-        "data-broken from rescue-dir sintykey "
+        "data-broken from rescue-dir sintykey pc-data pc-esp key-esp "
     const found = text.Find(options, " " + name + " ")
     match found {
         None: false

@@ -1,0 +1,217 @@
+package sinty.recovery
+
+import bootkit
+import linux
+import std.fs
+import std.text
+import texts
+
+// The places a rescue works in, beneath its private scratch directory.
+struct rescueWork {
+    root String
+    keyRootfs String
+    keyESP String
+    keyESPPart String
+    pcESP String
+    release String
+    out String
+}
+
+fn rescueWorkUnder(root String) rescueWork {
+    rescueWork {
+        root = text.Copy(root)
+        keyRootfs = root + "/key-rootfs"
+        keyESP = root + "/key-esp"
+        keyESPPart = root + "/key-esp-part"
+        pcESP = root + "/pc-esp"
+        release = root + "/release"
+        out = root + "/out"
+    }
+}
+
+// What the rescue of an installed computer is given.
+struct RescueTarget {
+    // Names the data partition of the computer.
+    Data String
+    // Names the system partition of the computer.
+    ESP String
+    // Names the system partition of the Key, empty when the Key booted from
+    // a system partition that is already mounted.
+    KeyESP String
+    // Names the folder that copied files go to.
+    Out String
+}
+
+// Lists the file system kinds the kernel can mount from a device, in the
+// order it registered them.
+fn blockKinds(table String) texts.List {
+    var out = texts.NewList()
+    var rest = cut(table, "\n")
+    while rest.before != "" || rest.found {
+        const line = bootkit.Trim(rest.before)
+        if line != "" && !text.StartsWith(rest.before, "nodev") {
+            out.Append(text.Copy(line))
+        }
+        rest = cut(rest.after, "\n")
+    }
+    out
+}
+
+// Mounts a device with whichever file system kind the kernel recognises on
+// it, as mount does when no kind is named.
+fn mountDetected(device String, target String, flags u64) Result<void, String> {
+    const table = fs.ReadTextSync("/proc/filesystems", 65536) else {
+        return .Err("read /proc/filesystems")
+    }
+    const kinds = blockKinds(table)
+    var last = "no file system kind"
+    var index = 0
+    while index < kinds.Len() {
+        const mounted = linux.Mount(device, target, kinds.At(index), flags, "")
+        match mounted {
+            Ok: {
+                return .Ok
+            }
+            Err(error): {
+                last = linux.Describe(error)
+            }
+        }
+        index += 1
+    }
+    .Err("mount " + device + " on " + target + ": " + last)
+}
+
+fn bindInto(source String, target String) Result<void, String> {
+    linux.Mount(source, target, "", linux.BindMount(), "") else error {
+        return .Err("bind " + source + " on " + target + ": " + linux.Describe(error))
+    }
+    .Ok
+}
+
+fn makeDirectories(work rescueWork) Result<void, String> {
+    const all = [
+        text.Copy(work.keyRootfs),
+        text.Copy(work.keyESP),
+        text.Copy(work.keyESPPart),
+        text.Copy(work.pcESP),
+        text.Copy(work.release),
+        text.Copy(work.out)
+    ]
+    for path in all {
+        fs.CreateDirectory(path) else {
+            return .Err("create " + path)
+        }
+    }
+    .Ok
+}
+
+// Mounts the system of the Key, so that its release can be exported.
+fn mountKeySystem(work rescueWork, keyESP String) Result<void, String> {
+    bindInto("/boot/rootfs", work.keyRootfs) else reason {
+        return .Err(reason)
+    }
+    if present("/boot/efi/EFI/atom/kernelcache-active.efi") {
+        return bindInto("/boot/efi/EFI/atom", work.keyESP)
+    }
+    if keyESP == "" return .Ok
+    mountDetected(keyESP, work.keyESPPart, linux.ReadOnly()) else reason {
+        return .Err(reason)
+    }
+    bindInto(work.keyESPPart + "/EFI/atom", work.keyESP)
+}
+
+fn exportKeyRelease(work rescueWork) Result<void, String> {
+    const arguments = [
+        "export-release",
+        "--out",
+        text.Copy(work.release),
+        "--wal",
+        work.keyRootfs + "/deployment.json",
+        "--rootfs-dir",
+        text.Copy(work.keyRootfs),
+        "--esp-dir",
+        text.Copy(work.keyESP)
+    ]
+    const ran = bootkit.RunWithInput("/usr/libexec/updated", arguments, "")
+    if ran.ExitCode != 0 {
+        return .Err("export the release of the Key: " + bootkit.Trim(ran.Output))
+    }
+    .Ok
+}
+
+// Mounts the computer being rescued: its system partition, and its data
+// partition on /var, or an empty /var when the data cannot be mounted.
+// Returns the data partition when it is broken, empty otherwise.
+fn mountComputer(work rescueWork, target RescueTarget) Result<String, String> {
+    bindInto(target.Out, work.out) else reason {
+        return .Err(reason)
+    }
+    mountDetected(target.ESP, work.pcESP, 0) else reason {
+        return .Err(reason)
+    }
+    fs.CreateDirectory(work.pcESP + "/EFI/atom") else {
+        return .Err("create " + work.pcESP + "/EFI/atom")
+    }
+    var broken = ""
+    const data = mountDetected(target.Data, "/var", 0)
+    match data {
+        Ok: {}
+        Err(reason): {
+            discard reason
+            linux.Mount("sinty-rescue-var", "/var", "tmpfs", 0, "mode=0755") else error {
+                return .Err("mount an empty /var: " + linux.Describe(error))
+            }
+            broken = text.Copy(target.Data)
+        }
+    }
+    fs.CreateDirectory("/var/boot/rootfs") else {
+        return .Err("create /var/boot/rootfs")
+    }
+    .Ok(broken)
+}
+
+// Sets up a private mount namespace holding the Key's release and the
+// installed computer, so the recovery can serve the rescue. Mounts never
+// leak into the rest of the system and go away with the process.
+fn PrepareRescue(target RescueTarget, scratch String) Result<String, String> {
+    linux.Unshare(linux.NewMountNamespace()) else error {
+        return .Err("unshare the mount namespace: " + linux.Describe(error))
+    }
+    linux.Mount("", "/", "", linux.Private() | linux.Recursive(), "") else error {
+        return .Err("make the mounts private: " + linux.Describe(error))
+    }
+    fs.CreateDirectory(scratch) else {
+        return .Err("create " + scratch)
+    }
+    linux.Mount("sinty-rescue", scratch, "tmpfs", 0, "mode=0700") else error {
+        return .Err("mount " + scratch + ": " + linux.Describe(error))
+    }
+    const work = rescueWorkUnder(scratch)
+    makeDirectories(work) else reason {
+        return .Err(reason)
+    }
+    mountKeySystem(work, target.KeyESP) else reason {
+        return .Err(reason)
+    }
+    exportKeyRelease(work) else reason {
+        return .Err(reason)
+    }
+    mountComputer(work, target)
+}
+
+// Points the recovery at the rescued computer and the release of the Key.
+fn rescueConfig(base Config, scratch String, broken String) Config {
+    const work = rescueWorkUnder(scratch)
+    var config = base.Clone()
+    config.DataDir = "/var"
+    config.Record = "/var/boot/rootfs/deployment.json"
+    config.Dirs = bootkit.StageDirs {
+        Rootfs = "/var/boot/rootfs"
+        ESP = work.pcESP + "/EFI/atom"
+        Firmware = ""
+    }
+    config.LocalRelease = text.Copy(work.release)
+    config.RescueDir = text.Copy(work.out)
+    config.BrokenData = text.Copy(broken)
+    config
+}

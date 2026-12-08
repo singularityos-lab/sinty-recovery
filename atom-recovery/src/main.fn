@@ -60,6 +60,18 @@ fn main(args [String]) i32 {
             }
         }
     }
+    if mode == "policy-setup" {
+        const prepared = SetupPolicy()
+        match prepared {
+            Ok: {
+                return 0
+            }
+            Err(reason): {
+                say("atom-recovery: " + reason)
+                return 1
+            }
+        }
+    }
     const config = configFrom(flags)
     if !bootkit.PathExists(config.RootKeyPath) {
         say(
@@ -67,6 +79,9 @@ fn main(args [String]) i32 {
             config.RootKeyPath + ": no such file or directory"
         )
         return 1
+    }
+    if mode == "rescue" {
+        return rescueMain(flags, config)
     }
     if mode == "serve" {
         const serving = spawn Serve(
@@ -98,6 +113,51 @@ fn main(args [String]) i32 {
             }
         }
     }
-    say("atom-recovery: unknown mode \"" + mode + "\" (tty | serve)")
+    say(
+        "atom-recovery: unknown mode \"" + mode +
+        "\" (tty | serve | rescue | policy-setup | reboot)"
+    )
     2
+}
+
+fn rescueScratch() String {
+    "/run/sinty-rescue/work"
+}
+
+// Rescues an installed computer from a running Sinty Key and serves its
+// recovery until the client is done.
+fn rescueMain(flags Flags, base Config) i32 {
+    const target = RescueTarget {
+        Data = flags.Value("pc-data", "")
+        ESP = flags.Value("pc-esp", "")
+        KeyESP = flags.Value("key-esp", "")
+        Out = flags.Value("rescue-dir", "")
+    }
+    if target.Data == "" || target.ESP == "" || target.Out == "" {
+        say("usage: atom-recovery --mode rescue --pc-data DEVICE --pc-esp DEVICE " +
+            "--key-esp DEVICE --rescue-dir DIR --socket SOCKET")
+        return 2
+    }
+    const prepared = PrepareRescue(target, rescueScratch())
+    const broken = match prepared {
+        Ok(value): value
+        Err(reason): {
+            say("atom-recovery: " + reason)
+            return 1
+        }
+    }
+    const config = rescueConfig(base, rescueScratch(), broken)
+    const serving = spawn Serve(
+        config.Clone(),
+        flags.Value("socket", "/run/atom-recovery.sock"),
+        ""
+    )
+    const served = $serving.wait()
+    match served {
+        Ok: 0
+        Err(reason): {
+            say("atom-recovery: " + reason)
+            1
+        }
+    }
 }

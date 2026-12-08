@@ -1,0 +1,188 @@
+package sinty.recovery
+
+import std.fs
+import texts
+
+fn passwdSample() String {
+    "root:x:0:0:root:/root:/bin/sh\n" +
+        "sinty:x:1000:1000::/home/sinty:/usr/bin/ush\n" +
+        "admin:x:1001:1001::/home/admin:/usr/bin/ush\n" +
+        "guest:x:1002:1002::/home/guest:/usr/bin/ush\n" +
+        "wheelie:x:1003:10::/home/wheelie:/usr/bin/ush\n" +
+        "locked:x:1004:1004::/home/locked:/sbin/nologin\n" +
+        "service:x:1005:1005::/var/lib/service:/usr/bin/ush\n" +
+        "nobody:x:65534:65534::/home/nobody:/usr/bin/ush\n" +
+        "broken:x:abc:1006::/home/broken:/usr/bin/ush\n"
+}
+
+fn groupSample() String {
+    "wheel:x:10:\n" + "sudo:x:27:admin,locked\n" + "users:x:100:guest\n"
+}
+
+fn policyListed(names texts.List, wanted String) bool {
+    var index = 0
+    while index < names.Len() {
+        if names.At(index) == wanted return true
+        index += 1
+    }
+    false
+}
+
+test "the policy group takes the first user and the administrators" {
+    const members = policyMembers(passwdSample(), groupSample())
+    expect(members.Len() == 3)
+    expect(members.At(0) == "sinty")
+    expect(members.At(1) == "admin")
+    expect(members.At(2) == "wheelie")
+    expect(!policyListed(members, "guest"))
+    expect(!policyListed(members, "locked"))
+    expect(!policyListed(members, "service"))
+    expect(!policyListed(members, "nobody"))
+}
+
+test "an existing policy group is recognised by its name only" {
+    expect(hasGroup("wheel:x:10:\nsinty-policy:x:990:sinty\n", "sinty-policy"))
+    expect(!hasGroup("wheel:x:10:sinty-policy\n", "sinty-policy"))
+}
+
+test "install identities are 32 lowercase hex digits" {
+    expect(validInstallID("0123456789abcdef0123456789abcdef"))
+    expect(!validInstallID("0123456789ABCDEF0123456789abcdef"))
+    expect(!validInstallID("0123456789abcdef0123456789abcde"))
+    expect(!validInstallID("0123456789abcdef-123456789abcdef"))
+}
+
+test "the identity already on one volume wins and a mismatch is refused" {
+    const id = "0123456789abcdef0123456789abcdef"
+    const other = "fedcba9876543210fedcba9876543210"
+    const fromData = chosenInstallID(id, "", other) else {
+        expect(false)
+        return
+    }
+    expect(fromData == id)
+    const fromESP = chosenInstallID("", id, other) else {
+        expect(false)
+        return
+    }
+    expect(fromESP == id)
+    const fresh = chosenInstallID("", "", other) else {
+        expect(false)
+        return
+    }
+    expect(fresh == other)
+    const clash = chosenInstallID(id, other, "")
+    match clash {
+        Ok(chosen): {
+            discard chosen
+            expect(false)
+        }
+        Err(reason): expect(reason == "installed volume IDs do not match")
+    }
+    const broken = chosenInstallID("", "", "not-an-id")
+    match broken {
+        Ok(chosen): {
+            discard chosen
+            expect(false)
+        }
+        Err(reason): expect(reason == "could not generate install ID")
+    }
+}
+
+fn scratchRoot() String {
+    const made = fs.CreateTempDirectory("tests", "policy-") else {
+        return ""
+    }
+    made
+}
+
+test "both volumes end up with the identity the data volume already had" {
+    const root = scratchRoot()
+    expect(root != "")
+    const paths = policyPathsUnder(root)
+    discard fs.CreateDirectory(paths.dataDir)
+    discard fs.CreateDirectory(paths.espRoot)
+    discard fs.WriteTextAtomic(paths.dataMarker, "", 16)
+    discard fs.WriteTextAtomic(paths.dataID, "0123456789abcdef0123456789abcdef\r\n", 64)
+    const settled = settleInstallID(paths, "fedcba9876543210fedcba9876543210")
+    match settled {
+        Ok: expect(true)
+        Err(reason): {
+            discard reason
+            expect(false)
+        }
+    }
+    const written = fs.ReadTextSync(paths.espID, 64) else {
+        discard fs.RemoveTree(root, 64, 8)
+        expect(false)
+        return
+    }
+    expect(written == "0123456789abcdef0123456789abcdef\n")
+    const kept = fs.ReadTextSync(paths.dataID, 64) else {
+        discard fs.RemoveTree(root, 64, 8)
+        expect(false)
+        return
+    }
+    expect(kept == "0123456789abcdef0123456789abcdef\r\n")
+    discard fs.RemoveTree(root, 64, 8)
+}
+
+test "a fresh install gets one new identity on both volumes" {
+    const root = scratchRoot()
+    expect(root != "")
+    const paths = policyPathsUnder(root)
+    discard fs.CreateDirectory(paths.dataDir)
+    discard fs.CreateDirectory(paths.espRoot)
+    discard fs.WriteTextAtomic(paths.dataMarker, "", 16)
+    const settled = settleInstallID(paths, "fedcba9876543210fedcba9876543210")
+    match settled {
+        Ok: expect(true)
+        Err(reason): {
+            discard reason
+            expect(false)
+        }
+    }
+    const data = fs.ReadTextSync(paths.dataID, 64) else {
+        discard fs.RemoveTree(root, 64, 8)
+        expect(false)
+        return
+    }
+    const esp = fs.ReadTextSync(paths.espID, 64) else {
+        discard fs.RemoveTree(root, 64, 8)
+        expect(false)
+        return
+    }
+    expect(data == "fedcba9876543210fedcba9876543210\n")
+    expect(esp == data)
+    discard fs.RemoveTree(root, 64, 8)
+}
+
+test "nothing is written when the data volume is not mounted" {
+    const root = scratchRoot()
+    expect(root != "")
+    const paths = policyPathsUnder(root)
+    discard fs.CreateDirectory(paths.espRoot)
+    const settled = settleInstallID(paths, "fedcba9876543210fedcba9876543210")
+    match settled {
+        Ok: expect(false)
+        Err(reason): expect(reason == "atom-data is not mounted")
+    }
+    expect(!present(paths.espID))
+    discard fs.RemoveTree(root, 64, 8)
+}
+
+test "a damaged identity stops the setup" {
+    const root = scratchRoot()
+    expect(root != "")
+    const paths = policyPathsUnder(root)
+    discard fs.CreateDirectory(paths.dataDir)
+    discard fs.CreateDirectory(paths.espState)
+    discard fs.WriteTextAtomic(paths.dataMarker, "", 16)
+    discard fs.WriteTextAtomic(paths.espID, "garbage\n", 64)
+    const settled = settleInstallID(paths, "fedcba9876543210fedcba9876543210")
+    match settled {
+        Ok: expect(false)
+        Err(reason): expect(reason == "invalid system partition install ID")
+    }
+    expect(!present(paths.dataID))
+    discard fs.RemoveTree(root, 64, 8)
+}

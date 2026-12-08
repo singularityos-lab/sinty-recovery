@@ -90,7 +90,7 @@ fn padRight(value String, width u64) String {
 }
 
 fn lower(value String) String {
-    if value == "S" return "s"
+    if value == "Y" return "y"
     text.Copy(value)
 }
 
@@ -111,18 +111,18 @@ fn Reboot() Result<void, String> {
 }
 
 task consoleWifi($config Config) bool {
-    show("Scansione reti...\n")
+    show("Scanning for networks...\n")
     const results = wifiScanResults(config.Iface)
     const table = match results {
         Ok(found): found
         Err(reason): {
-            show("Scan fallito: " + reason + "\n")
+            show("Scan failed: " + reason + "\n")
             return true
         }
     }
     const lines = networkLines(table)
     if lines.Len() == 0 {
-        show("Nessuna rete trovata.\n")
+        show("No networks found.\n")
         return true
     }
     var index = 0
@@ -143,7 +143,7 @@ task consoleWifi($config Config) bool {
         }
         index += 1
     }
-    const asking = spawn prompt("Rete (numero)> ")
+    const asking = spawn prompt("Network (number)> ")
     const answered = $asking.wait()
     const selection = match answered {
         None: {
@@ -157,7 +157,7 @@ task consoleWifi($config Config) bool {
         Err(error): 0
     }
     if choice < 1 || choice > i64.From(lines.Len()) {
-        show("Selezione non valida.\n")
+        show("Invalid selection.\n")
         return true
     }
     const position = i32.From(choice - 1) else {
@@ -181,18 +181,18 @@ task consoleWifi($config Config) bool {
             }
         }
     }
-    show("Connessione a " + quotedGo(network.SSID) + "...\n")
+    show("Connecting to " + quotedGo(network.SSID) + "...\n")
     const connected = wifiConnect(config.Iface, network.SSID, key)
     match connected {
-        Err(reason): show("Connessione fallita: " + reason + "\n")
-        Ok: show("Connesso.\n")
+        Err(reason): show("Connection failed: " + reason + "\n")
+        Ok: show("Connected.\n")
     }
     true
 }
 
 task consoleReinstall($config Config) bool {
     const asking = spawn prompt(
-        "Scaricare e reinstallare una Sinty fresca? Serve la rete. [s/N]> "
+        "Download and reinstall Sinty OS? Requires a network. [y/N]> "
     )
     const answered = $asking.wait()
     const answer = match answered {
@@ -201,19 +201,19 @@ task consoleReinstall($config Config) bool {
         }
         Some(found): found
     }
-    if lower(answer) != "s" return true
-    show("Scarico e verifico l'immagine firmata...\n")
+    if lower(answer) != "y" return true
+    show("Downloading and verifying the signed image...\n")
     const running = spawn reinstall(config.Clone())
     const outcome = $running.wait()
     match outcome {
-        Err(reason): show("Reinstall fallita: " + reason + "\n")
-        Ok(message): show(message + "\nRiavvia per bootare l'immagine nuova.\n")
+        Err(reason): show("Reinstall failed: " + reason + "\n")
+        Ok(message): show(message + "\nReboot to start the new image.\n")
     }
     true
 }
 
 task consoleRepairLoader($config Config) bool {
-    const asking = spawn prompt("Reinstallare il loader di avvio firmato? [s/N]> ")
+    const asking = spawn prompt("Reinstall the signed boot loader? [y/N]> ")
     const answered = $asking.wait()
     const answer = match answered {
         None: {
@@ -221,10 +221,10 @@ task consoleRepairLoader($config Config) bool {
         }
         Some(found): found
     }
-    if lower(answer) != "s" return true
+    if lower(answer) != "y" return true
     const repaired = repairLoader(config)
     match repaired {
-        Err(reason): show("Ripara loader: " + reason + "\n")
+        Err(reason): show("Boot loader repair: " + reason + "\n")
         Ok(message): show(message + "\n")
     }
     true
@@ -233,7 +233,7 @@ task consoleRepairLoader($config Config) bool {
 fn consoleStatus(config Config) void {
     const loaded = bootkit.LoadDeployment(config.Record)
     match loaded {
-        None: show("Stato: deployment: no valid WAL\n")
+        None: show("Status: no valid deployment record\n")
         Some(record): {
             show(
                 "current=" + record.RootFS.Current + " pending=" + record.RootFS.Pending +
@@ -302,41 +302,41 @@ task consoleUnlock($config Config) bool {
 }
 
 fn mainMenu() String {
-    "\n=== Sinty Recovery ===\n" + "  1) Connetti al wifi\n" +
-        "  2) Reinstalla Sinty (scarica)\n" + "  3) Ripara (torna all'ultima buona)\n" +
-        "  4) Stato\n" + "  5) Unlock bootloader (erases all data)\n" + "  6) Riavvia\n" +
-        "  7) Ripara il loader di avvio\n" + "  q) Esci\n"
+    "\n=== Sinty Recovery ===\n" + "  1) Connect to Wi-Fi\n" +
+        "  2) Reinstall Sinty OS (download)\n" + "  3) Roll back to the last working system\n" +
+        "  4) Status\n" + "  5) Unlock bootloader (erases all data)\n" + "  6) Reboot\n" +
+        "  7) Repair the boot loader\n" + "  q) Quit\n"
 }
 
 fn consoleRepair(config Config) void {
     const repaired = repair(config)
     match repaired {
-        Err(reason): show("Ripara: " + reason + "\n")
+        Err(reason): show("Rollback: " + reason + "\n")
         Ok(message): show(message + "\n")
     }
 }
 
 fn consoleDataCheck(config Config) void {
-    show("Controllo in corso...\n")
+    show("Checking...\n")
     const checked = dataCheck(config)
     const check = match checked {
         Ok(found): found
         Err(reason): {
-            show("Controllo non riuscito: " + reason + "\n")
+            show("Check failed: " + reason + "\n")
             return
         }
     }
     match check.Verdict {
-        Clean: show("Nessun danno trovato.\n")
+        Clean: show("No damage found.\n")
         Accounting: show(
-            "Danni solo nei conteggi del filesystem: la riparazione non tocca i file.\n"
+            "Only file system counters are damaged. Repair leaves files untouched.\n"
         )
         Unrepairable: show(
-            "La partizione dati non ha piu' strutture valide e non si puo' riparare. " +
-            "Salva il rapporto e reinstalla.\n"
+            "The data partition has no valid structures left and cannot be repaired. " +
+            "Save the report and reinstall.\n"
         )
         NeedsUser: show(
-            "La riparazione potrebbe rimuovere file. Serve il PIN del proprietario.\n"
+            "Repair may remove files. Requires the owner's PIN.\n"
         )
     }
     var index = 0
@@ -351,14 +351,14 @@ task consoleDataRepair($config Config) bool {
     const check = match checked {
         Ok(found): found
         Err(reason): {
-            show("Controllo non riuscito: " + reason + "\n")
+            show("Check failed: " + reason + "\n")
             return true
         }
     }
     var risky = false
     match check.Verdict {
         Unrepairable: {
-            show("La partizione dati non si puo' riparare. Nulla e' stato modificato.\n")
+            show("The data partition cannot be repaired. Nothing was changed.\n")
             return true
         }
         NeedsUser: {
@@ -371,14 +371,14 @@ task consoleDataRepair($config Config) bool {
     if risky {
         if verifierUsers(config).Len() == 0 {
             show(
-                "Questo dispositivo non puo' verificare il PIN senza la partizione dati. " +
-                "Salva il rapporto e reinstalla.\n"
+                "This device cannot verify the PIN without the data partition. " +
+                "Save the report and reinstall.\n"
             )
             return true
         }
-        show("ATTENZIONE: questa riparazione puo' rimuovere file danneggiati.\n")
+        show("WARNING: this repair can remove damaged files.\n")
         setEcho(false)
-        const typing = spawn prompt("PIN del proprietario> ")
+        const typing = spawn prompt("Owner PIN> ")
         const typed = $typing.wait()
         setEcho(true)
         show("\n")
@@ -388,7 +388,7 @@ task consoleDataRepair($config Config) bool {
                 pin = found
             }
         }
-        const confirming = spawn prompt("Scrivi REPAIR per continuare> ")
+        const confirming = spawn prompt("Type REPAIR to continue> ")
         const confirmed = $confirming.wait()
         match confirmed {
             None: {}
@@ -397,17 +397,17 @@ task consoleDataRepair($config Config) bool {
             }
         }
     }
-    show("Riparazione in corso...\n")
+    show("Repairing...\n")
     const outcome = dataRepair(config, pin, confirm)
     show(outcome.Message + "\n")
     true
 }
 
 fn brokenMenu() String {
-    "\n=== Sinty Recovery: partizione dati danneggiata ===\n" +
-        "  1) Controlla la partizione (non scrive nulla)\n" + "  2) Ripara la partizione\n" +
-        "  3) Salva il rapporto sulla partizione di sistema\n" + "  4) Avvia Sinty OS\n" +
-        "  5) Connetti al wifi\n" + "  6) Riavvia\n"
+    "\n=== Sinty Recovery: data partition damaged ===\n" +
+        "  1) Check the partition (read-only)\n" + "  2) Repair the partition\n" +
+        "  3) Save the report to the system partition\n" + "  4) Start Sinty OS\n" +
+        "  5) Connect to Wi-Fi\n" + "  6) Reboot\n"
 }
 
 fn consoleReport(config Config) void {
@@ -415,22 +415,22 @@ fn consoleReport(config Config) void {
     const check = match checked {
         Ok(found): found
         Err(reason): {
-            show("Rapporto non salvato: " + reason + "\n")
+            show("Report not saved: " + reason + "\n")
             return
         }
     }
     const saved = saveReport(config, check)
     match saved {
-        Err(reason): show("Rapporto non salvato: " + reason + "\n")
-        Ok(path): show("Rapporto salvato in " + path + "\n")
+        Err(reason): show("Report not saved: " + reason + "\n")
+        Ok(path): show("Report saved to " + path + "\n")
     }
 }
 
 // Runs the console for a computer whose data partition does not mount.
 task runBrokenConsole($config Config) Result<void, String> {
     show(
-        "\nLa partizione dati " + config.BrokenData + " non si monta. Il sistema installato " +
-        "e i suoi aggiornamenti stanno su questa partizione.\n"
+        "\nThe data partition " + config.BrokenData + " does not mount. The installed system " +
+        "and its updates live on this partition.\n"
     )
     while true {
         show(brokenMenu())
@@ -467,10 +467,10 @@ task runBrokenConsole($config Config) Result<void, String> {
             continue
         }
         if choice == "6" {
-            show("Riavvio...\n")
+            show("Rebooting...\n")
             return Reboot()
         }
-        show("Scelta non valida.\n")
+        show("Invalid choice.\n")
     }
     .Ok
 }
@@ -523,7 +523,7 @@ task RunTTY($config Config) Result<void, String> {
             continue
         }
         if choice == "6" {
-            show("Riavvio...\n")
+            show("Rebooting...\n")
             return Reboot()
         }
         if choice == "7" {
@@ -533,7 +533,7 @@ task RunTTY($config Config) Result<void, String> {
             continue
         }
         if choice == "q" || choice == "Q" return .Ok
-        show("Scelta non valida.\n")
+        show("Invalid choice.\n")
     }
     .Ok
 }

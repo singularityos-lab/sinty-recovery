@@ -1,6 +1,7 @@
 package sinty.recovery
 
 import bootkit
+import foundation.worker
 import linux
 import std.format
 import std.fs
@@ -674,7 +675,9 @@ task Serve($config Config, $socket String, $group String) Result<void, String> {
     const accepting = spawn acceptLoop($listener, $connectionsIn)
     const working = spawn jobLoop(config.Clone(), $jobs, $updatesIn)
     const stopping = spawn stopLoop($stopsIn)
-    const cabling = spawn wiredLoop($wiredIn)
+    const Channel { sender as cablingStop receiver as cablingStopped } = channel<void>(0)
+    const cabling = worker.NewPool(1)
+    cabling.Start(spawn wiredLoop($wiredIn, $cablingStopped))
     var ui = uiState {
         state = 0
         progress = -1
@@ -743,7 +746,8 @@ task Serve($config Config, $socket String, $group String) Result<void, String> {
     discard accepting
     discard working
     discard stopping
-    discard cabling
+    discard cablingStop
+    cabling.Shutdown()
     discard fs.RemoveFile(socket)
     .Ok
 }

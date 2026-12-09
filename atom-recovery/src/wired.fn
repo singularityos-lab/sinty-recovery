@@ -157,8 +157,9 @@ fn wiredState(current String) String {
 
 // Reports the wired interface that brings the recovery online, or an empty
 // name when its cable goes, for as long as the recovery runs.
-task wiredLoop($online Sender<String>) void {
+task wiredLoop($online Sender<String>, $stop Receiver<void>) void {
     var current = ""
+    var halt = stop
     while true {
         const next = wiredState(current)
         if next != current {
@@ -168,6 +169,15 @@ task wiredLoop($online Sender<String>) void {
                 return
             }
         }
-        linux.Pause(3000)
+        select {
+            halt.receive(): {
+                return
+            }
+            timeout 3000000000: {}
+            else error: {
+                discard error
+                return
+            }
+        }
     }
 }

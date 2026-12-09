@@ -1,0 +1,641 @@
+package sinty.recovery
+
+import bootkit
+import linux
+import std.bytes
+import std.fs
+import std.text
+import texts
+
+// Lists the kernel modules the recovery loads before it looks for disks.
+fn initModules() texts.List {
+    var modules = texts.NewList()
+    const names = "f2fs vfat efivarfs tpm tpm_tis tpm_crb simpledrm cfg80211 mac80211 iwlwifi " +
+        "mt7921e ath11k_pci e1000e igb igc r8169 tg3 atl1c alx"
+    var start u64 = 0
+    var index u64 = 0
+    const size = text.ByteLen(names)
+    while index <= size {
+        if index == size || bootkit.ByteAt(names, index) == 32 {
+            modules.Append(bootkit.Slice(names, start, index))
+            start = index + 1
+        }
+        index += 1
+    }
+    modules
+}
+
+fn initEnvironment() String {
+    "PATH=/bin:/sbin:/usr/bin:/usr/sbin\0HOME=/\0TERM=linux\0XDG_CACHE_HOME=/run/cache\0"
+}
+
+fn selfPath() String {
+    "/sbin/atom-recovery"
+}
+
+fn uiPath() String {
+    "/usr/bin/sinty-recovery-ui"
+}
+
+fn socketPath() String {
+    "/run/atom-recovery.sock"
+}
+
+// Prints why the recovery cannot go on and keeps the computer still until
+// it is switched off.
+fn recoveryFail(message String) void {
+    say(message)
+    say("Turn the computer off with its power button.")
+    while true {
+        linux.Pause(60000)
+    }
+}
+
+fn consoleProgram(path String, arguments String) linux.Program {
+    var program = linux.NewProgram(path, arguments)
+    program.Environment = initEnvironment()
+    program.Input = 0
+    program.Output = 1
+    program.Error = 2
+    program
+}
+
+fn silentProgram(path String, arguments String) linux.Program {
+    var program = linux.NewProgram(path, arguments)
+    program.Environment = initEnvironment()
+    program
+}
+
+// Runs a program to its end and reports whether it ended cleanly.
+fn runToEnd(program linux.Program) bool {
+    const started = linux.Start(program) else {
+        return false
+    }
+    const ended = linux.WaitFor(started) else {
+        return false
+    }
+    ended.Clean()
+}
+
+fn loadModules() void {
+    const modules = initModules()
+    var index = 0
+    while index < modules.Len() {
+        const name = modules.At(index)
+        discard runToEnd(silentProgram("/sbin/modprobe", "modprobe\0" + name + "\0"))
+        index += 1
+    }
+}
+
+fn createDirectories(paths String) void {
+    var start u64 = 0
+    var index u64 = 0
+    const size = text.ByteLen(paths)
+    while index <= size {
+        if index == size || bootkit.ByteAt(paths, index) == 32 {
+            discard fs.CreateDirectory(bootkit.Slice(paths, start, index))
+            start = index + 1
+        }
+        index += 1
+    }
+}
+
+fn hexLower(code u64) bool {
+    (code >= 48 && code <= 57) || (code >= 97 && code <= 102)
+}
+
+// Reports whether a value is an install id: 32 lowercase hexadecimal digits.
+fn ValidInstallID(value String) bool {
+    if text.ByteLen(value) != 32 return false
+    var index u64 = 0
+    while index < 32 {
+        if !hexLower(bootkit.ByteAt(value, index)) return false
+        index += 1
+    }
+    true
+}
+
+// Returns a file's content without carriage returns and line feeds, or
+// nothing when it cannot be read.
+fn WithoutLineEnds(content String) String {
+    var out = ""
+    var index u64 = 0
+    const size = text.ByteLen(content)
+    while index < size {
+        const code = bootkit.ByteAt(content, index)
+        if code != 10 && code != 13 {
+            out += bootkit.Slice(content, index, index + 1)
+        }
+        index += 1
+    }
+    out
+}
+
+fn installID(path String) String {
+    const content = fs.ReadTextSync(path, 1048576) else {
+        return ""
+    }
+    WithoutLineEnds(content)
+}
+
+fn lineSpace(code u64) bool {
+    code == 32 || code == 9 || code == 11 || code == 12 || code == 13
+}
+
+fn digit(code u64) bool {
+    code >= 48 && code <= 57
+}
+
+fn skipSpace(line String, start u64) u64 {
+    var index = start
+    const size = text.ByteLen(line)
+    while index < size && lineSpace(bootkit.ByteAt(line, index)) {
+        index += 1
+    }
+    index
+}
+
+// Finds the place right after `"key"`, blanks and a colon and blanks, when
+// the line has one at `start`.
+fn valueAfterKey(line String, start u64, key String) Option<u64> {
+    const quoted = "\"" + key + "\""
+    const size = text.ByteLen(line)
+    const keySize = text.ByteLen(quoted)
+    if start + keySize > size return .None
+    if bootkit.Slice(line, start, start + keySize) != quoted return .None
+    const colon = skipSpace(line, start + keySize)
+    if colon >= size || bootkit.ByteAt(line, colon) != 58 return .None
+    .Some(skipSpace(line, colon + 1))
+}
+
+fn armedAt(line String, start u64) bool {
+    const found = valueAfterKey(line, start, "armed")
+    match found {
+        None: false
+        Some(place): {
+            const size = text.ByteLen(line)
+            place + 4 <= size && bootkit.Slice(line, place, place + 4) == "true"
+        }
+    }
+}
+
+fn ownerAt(line String, start u64) bool {
+    const found = valueAfterKey(line, start, "owner_uid")
+    match found {
+        None: false
+        Some(place): {
+            const size = text.ByteLen(line)
+            if place + 4 > size return false
+            const first = bootkit.ByteAt(line, place)
+            if first < 49 || first > 57 return false
+            digit(bootkit.ByteAt(line, place + 1)) && digit(bootkit.ByteAt(line, place + 2)) &&
+                digit(bootkit.ByteAt(line, place + 3))
+        }
+    }
+}
+
+fn anyLineHas(content String, owner bool) bool {
+    var position u64 = 0
+    const size = text.ByteLen(content)
+    while position < size {
+        var end = position
+        while end < size && bootkit.ByteAt(content, end) != 10 {
+            end += 1
+        }
+        const line = bootkit.Slice(content, position, end)
+        var index u64 = 0
+        const lineSize = text.ByteLen(line)
+        while index < lineSize {
+            if owner && ownerAt(line, index) return true
+            if !owner && armedAt(line, index) return true
+            index += 1
+        }
+        position = end + 1
+    }
+    false
+}
+
+// Reports whether an unlock record arms the unlock for a person account:
+// `"armed": true` and an `"owner_uid"` of 1000 or more.
+fn UnlockArmed(content String) bool {
+    anyLineHas(content, false) && anyLineHas(content, true)
+}
+
+fn unlockArmed(path String) bool {
+    const content = fs.ReadTextSync(path, 1048576) else {
+        return false
+    }
+    UnlockArmed(content)
+}
+
+fn byteOf(data bytes.Bytes, index u64) u64 {
+    const value = data.At(index) else {
+        return 0
+    }
+    value
+}
+
+// Reads the volume name of an F2FS superblock, the UTF-16 text blkid reports
+// as its label. Names outside ASCII come back empty.
+fn F2FSLabel(volume bytes.Bytes) String {
+    const size = volume.Len() else {
+        return ""
+    }
+    var out = ""
+    var index u64 = 0
+    while index + 1 < size {
+        const low = byteOf(volume, index)
+        const high = byteOf(volume, index + 1)
+        if low == 0 && high == 0 return out
+        if high != 0 || low < 32 || low > 126 return ""
+        out += bootkit.Slice(printable(), low - 32, low - 31)
+        index += 2
+    }
+    out
+}
+
+fn printable() String {
+    " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`" +
+        "abcdefghijklmnopqrstuvwxyz{|}~"
+}
+
+fn f2fsLabel(device String) String {
+    const volume = linux.ReadRange(device, 1148, 1024) else {
+        return ""
+    }
+    F2FSLabel(volume)
+}
+
+fn atomData(device String) bool {
+    bootkit.FSType(device) == "f2fs" && f2fsLabel(device) == "atom-data"
+}
+
+fn partitionNames() texts.List {
+    const names = bootkit.ChildNames("/sys/class/block")
+    var sorted = texts.NewList()
+    var index = 0
+    while index < names.Len() {
+        const name = names.At(index)
+        if bootkit.PathExists("/sys/class/block/" + name + "/partition") {
+            sorted.Append(text.Copy(name))
+        }
+        index += 1
+    }
+    sorted.Sorted()
+}
+
+fn readOnly() u64 {
+    linux.ReadOnly()
+}
+
+fn sliceText(data bytes.Bytes, start u64, size u64) String {
+    var out = ""
+    var index u64 = 0
+    while index < size {
+        const code = byteOf(data, start + index)
+        if code < 32 || code > 126 return out
+        out += bootkit.Slice(printable(), code - 32, code - 31)
+        index += 1
+    }
+    out
+}
+
+// Reports whether a boot sector carries the FAT signature and file system
+// name that mkfs.vfat writes, as blkid checks before calling it vfat.
+fn FATBootSector(sector bytes.Bytes) bool {
+    const size = sector.Len() else {
+        return false
+    }
+    if size < 512 return false
+    if byteOf(sector, 510) != 85 || byteOf(sector, 511) != 170 return false
+    text.StartsWith(sliceText(sector, 54, 5), "FAT1") ||
+        sliceText(sector, 82, 5) == "FAT32"
+}
+
+fn fatDevice(device String) bool {
+    const sector = linux.ReadRange(device, 0, 512) else {
+        return false
+    }
+    FATBootSector(sector)
+}
+
+fn probeESP(device String, target String) bool {
+    fatDevice(device) && mountESP(device, target)
+}
+
+fn mountESP(device String, target String) bool {
+    linux.Mount(device, target, "vfat", readOnly(), "") else error {
+        return false
+    }
+    true
+}
+
+fn mountData(device String, target String) bool {
+    linux.Mount(device, target, "f2fs", readOnly(), "norecovery") else error {
+        return false
+    }
+    true
+}
+
+struct Located {
+    Count i32
+    ESP String
+    Data String
+}
+
+fn emptyLocated() Located {
+    Located { Count = 0 ESP = "" Data = "" }
+}
+
+fn atomDir() String {
+    "/run/probe/EFI/atom"
+}
+
+fn recoveryInstalled() bool {
+    bootkit.PathExists(atomDir() + "/kernelcache-recovery.efi")
+}
+
+fn sameDisk(left String, right String) bool {
+    bootkit.DiskOf("/dev/" + left) == bootkit.DiskOf("/dev/" + right)
+}
+
+fn dataMatches(data String, espID String) bool {
+    const id = installID("/run/data-probe/.atom-install-id")
+    bootkit.PathExists("/run/data-probe/.atom-var") && ValidInstallID(id) && id == espID &&
+        bootkit.PathExists("/run/data-probe/boot/rootfs/deployment.json")
+}
+
+fn pairsOn(esp String, espID String, names texts.List, $found Located) Located {
+    var result = found
+    var index = 0
+    while index < names.Len() {
+        const data = names.At(index)
+        index += 1
+        if data == esp || !sameDisk(data, esp) || !atomData("/dev/" + data) continue
+        if !mountData("/dev/" + data, "/run/data-probe") continue
+        if dataMatches(data, espID) {
+            result.Count += 1
+            result.ESP = "/dev/" + esp
+            result.Data = "/dev/" + data
+        }
+        bootkit.Unmount("/run/data-probe")
+    }
+    result
+}
+
+// Looks for installed systems whose ESP and atom-data agree, only armed
+// ones when asked to.
+fn findPairs(wantArmed bool) Located {
+    const names = partitionNames()
+    var found = emptyLocated()
+    var index = 0
+    while index < names.Len() {
+        const esp = names.At(index)
+        index += 1
+        if !probeESP("/dev/" + esp, "/run/probe") continue
+        const espID = installID(atomDir() + "/state/install-id")
+        const valid = recoveryInstalled() && ValidInstallID(espID)
+        const armed = unlockArmed(atomDir() + "/state/unlock-armed")
+        if valid && (!wantArmed || armed) {
+            found = pairsOn(esp, espID, names, $found)
+        }
+        bootkit.Unmount("/run/probe")
+    }
+    found
+}
+
+fn brokenOn(esp String, names texts.List, $found Located) Located {
+    var result = found
+    var index = 0
+    while index < names.Len() {
+        const data = names.At(index)
+        index += 1
+        if data == esp || !sameDisk(data, esp) || !atomData("/dev/" + data) continue
+        if mountData("/dev/" + data, "/run/data-probe") {
+            bootkit.Unmount("/run/data-probe")
+            continue
+        }
+        result.Count += 1
+        result.ESP = "/dev/" + esp
+        result.Data = "/dev/" + data
+    }
+    result
+}
+
+// Looks for one installed system whose atom-data no longer mounts.
+fn findBroken() Located {
+    const names = partitionNames()
+    var found = emptyLocated()
+    var index = 0
+    while index < names.Len() {
+        const esp = names.At(index)
+        index += 1
+        if !probeESP("/dev/" + esp, "/run/probe") continue
+        const espID = installID(atomDir() + "/state/install-id")
+        if recoveryInstalled() && ValidInstallID(espID) {
+            found = brokenOn(esp, names, $found)
+        }
+        bootkit.Unmount("/run/probe")
+    }
+    found
+}
+
+// Looks for one ESP of an installed system, whatever its data holds.
+fn findESPOnly() Located {
+    const names = partitionNames()
+    var found = emptyLocated()
+    var index = 0
+    while index < names.Len() {
+        const esp = names.At(index)
+        index += 1
+        if !probeESP("/dev/" + esp, "/run/probe") continue
+        const espID = installID(atomDir() + "/state/install-id")
+        if recoveryInstalled() && ValidInstallID(espID) {
+            found.Count += 1
+            found.ESP = "/dev/" + esp
+        }
+        bootkit.Unmount("/run/probe")
+    }
+    found
+}
+
+fn wirelessInterface() String {
+    const names = bootkit.ChildNames("/sys/class/net")
+    var chosen = ""
+    var index = 0
+    while index < names.Len() {
+        const name = names.At(index)
+        index += 1
+        if !bootkit.PathExists("/sys/class/net/" + name + "/wireless") continue
+        if chosen == "" || text.Compare(name, chosen) < 0 {
+            chosen = text.Copy(name)
+        }
+    }
+    chosen
+}
+
+// Starts the wireless supplicant on the first wireless interface and names
+// the interface the recovery uses.
+fn startWifi() String {
+    const wifi = wirelessInterface()
+    createDirectories("/run/wpa_supplicant /run/cache")
+    if wifi != "" && bootkit.Executable("/sbin/wpa_supplicant") {
+        const arguments = "wpa_supplicant\0-B\0-i\0" + wifi + "\0-C\0/run/wpa_supplicant\0"
+        if !runToEnd(silentProgram("/sbin/wpa_supplicant", arguments)) {
+            say("Sinty Recovery could not start the wireless supplicant on " + wifi + ".")
+        }
+    }
+    if wifi == "" return "wlan0"
+    wifi
+}
+
+fn startAgent(arguments String) i32 {
+    var agent = consoleProgram(selfPath(), "atom-recovery\0--mode\0serve\0" + arguments)
+    agent.Input = -1
+    const started = linux.Start(agent) else {
+        return 0
+    }
+    var wait = 0
+    while !bootkit.PathExists(socketPath()) && wait < 50 {
+        linux.Pause(100)
+        wait += 1
+    }
+    started
+}
+
+fn ended(process i32) bool {
+    const collected = linux.Collect(process) else {
+        return true
+    }
+    collected.Any()
+}
+
+fn stopAgent(process i32) void {
+    if process <= 0 return
+    discard linux.Signal(process, 15)
+    var wait = 0
+    while !ended(process) && wait < 30 {
+        linux.Pause(100)
+        wait += 1
+    }
+    discard linux.Signal(process, 9)
+    discard linux.WaitFor(process)
+}
+
+fn rebootNow() void {
+    const restarted = Reboot()
+    match restarted {
+        Ok: {}
+        Err(reason): recoveryFail("Sinty Recovery could not restart the computer: " + reason)
+    }
+}
+
+fn graphicalRecovery(arguments String) bool {
+    if !bootkit.Executable(uiPath()) return false
+    const agent = startAgent(arguments)
+    const ui = consoleProgram(uiPath(), "sinty-recovery-ui\0")
+    if bootkit.PathExists(socketPath()) && runToEnd(ui) {
+        stopAgent(agent)
+        return true
+    }
+    stopAgent(agent)
+    false
+}
+
+fn brokenRecovery(esp String, broken String) void {
+    if !mountESP(esp, "/boot/efi") {
+        recoveryFail("Sinty Recovery could not mount the system partition.")
+    }
+    const wifi = startWifi()
+    var arguments = ""
+    if broken != "" {
+        arguments = "--data-broken\0" + broken + "\0"
+    }
+    arguments += "--iface\0" + wifi + "\0--wal\0/run/no-deployment.json\0" +
+        "--rootfs-dir\0/run/no-rootfs\0--esp-dir\0/boot/efi/EFI/atom\0" +
+        "--sintykey\0/usr/bin/sintykey\0"
+    if graphicalRecovery(arguments) {
+        rebootNow()
+    }
+    if bootkit.Executable(uiPath()) {
+        say("Graphical recovery unavailable. Starting text recovery.")
+    }
+    discard runToEnd(consoleProgram(selfPath(), "atom-recovery\0--mode\0tty\0" + arguments))
+    rebootNow()
+}
+
+fn locateSystem() Located {
+    const armed = findPairs(true)
+    if armed.Count == 1 return armed
+    if armed.Count > 1 {
+        recoveryFail("Sinty Recovery found multiple armed installed systems.")
+    }
+    const any = findPairs(false)
+    if any.Count == 1 return any
+    if any.Count > 1 {
+        recoveryFail("Sinty Recovery found multiple installed systems.")
+    }
+    const broken = findBroken()
+    if broken.Count == 1 {
+        brokenRecovery(broken.ESP, broken.Data)
+    }
+    emptyLocated()
+}
+
+fn waitForSystem() Located {
+    var tries = 0
+    while true {
+        const found = locateSystem()
+        if found.Count == 1 return found
+        tries += 1
+        if tries >= 30 {
+            const esp = findESPOnly()
+            if esp.Count == 1 {
+                brokenRecovery(esp.ESP, "")
+            }
+            recoveryFail("Sinty Recovery could not find a valid installed system.")
+        }
+        linux.Pause(500)
+    }
+    emptyLocated()
+}
+
+fn mountSystem(found Located) void {
+    linux.Mount(found.Data, "/var", "f2fs", 0, "") else error {
+        recoveryFail("Sinty Recovery could not mount atom-data.")
+        return
+    }
+    bootkit.Bind("/var/boot", "/boot") else {
+        recoveryFail("Sinty Recovery could not expose the rootfs slots.")
+        return
+    }
+    discard fs.CreateDirectory("/boot/efi")
+    linux.Mount(found.ESP, "/boot/efi", "vfat", 0, "") else error {
+        recoveryFail("Sinty Recovery could not mount the system partition.")
+        return
+    }
+}
+
+// Runs as the recovery image's first process: finds the installed system,
+// mounts it and hands it to the graphical recovery, or to the text one when
+// the graphical one cannot start.
+fn RunInit() i32 {
+    bootkit.MountEarly()
+    createDirectories("/run/probe /run/data-probe /var /boot /boot/efi")
+    loadModules()
+    const found = waitForSystem()
+    mountSystem(found)
+    const wifi = startWifi()
+    const arguments = "--iface\0" + wifi + "\0--wal\0/boot/rootfs/deployment.json\0" +
+        "--data-dir\0/var\0--rootfs-dir\0/boot/rootfs\0--esp-dir\0/boot/efi/EFI/atom\0" +
+        "--sintykey\0/usr/bin/sintykey\0"
+    if graphicalRecovery(arguments) {
+        rebootNow()
+    }
+    say("Graphical recovery unavailable. Starting text recovery.")
+    if !runToEnd(consoleProgram(selfPath(), "atom-recovery\0--mode\0tty\0" + arguments)) {
+        recoveryFail("Sinty Recovery stopped.")
+    }
+    rebootNow()
+    0
+}

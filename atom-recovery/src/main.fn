@@ -3,6 +3,7 @@ package sinty.recovery
 import bootkit
 import std.io
 import std.parse
+import std.process
 
 fn say(message String) void {
     // Nothing can be done about a standard error that cannot be written.
@@ -42,12 +43,14 @@ fn configFrom(flags Flags) Config {
 }
 
 fn main(args [String]) i32 {
+    if process.CurrentID() == 1 return RunInit()
     const flags = ParseFlags(args)
     if flags.Problem != "" {
         say(flags.Problem)
         return 2
     }
     const mode = flags.Value("mode", "tty")
+    if mode == "init" return RunInit()
     if mode == "reboot" {
         const restarted = Reboot()
         match restarted {
@@ -115,7 +118,7 @@ fn main(args [String]) i32 {
     }
     say(
         "atom-recovery: unknown mode \"" + mode +
-        "\" (tty | serve | rescue | policy-setup | reboot)"
+        "\" (tty | serve | rescue | policy-setup | reboot | init)"
     )
     2
 }

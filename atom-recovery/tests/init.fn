@@ -1,0 +1,83 @@
+package sinty.recovery
+
+import bootkit
+import std.bytes
+import std.text
+
+fn utf16(value String, size u64) own bytes.Bytes {
+    var out = ""
+    var index u64 = 0
+    while index < size {
+        if index < text.ByteLen(value) {
+            out += bootkit.Slice(value, index, index + 1)
+        } else {
+            out += "\0"
+        }
+        out += "\0"
+        index += 1
+    }
+    bytes.FromText(out)
+}
+
+test "an install id is 32 lowercase hexadecimal digits" {
+    expect(ValidInstallID("0123456789abcdef0123456789abcdef"))
+    expect(!ValidInstallID("0123456789ABCDEF0123456789abcdef"))
+    expect(!ValidInstallID("0123456789abcdef0123456789abcde"))
+    expect(!ValidInstallID("0123456789abcdef0123456789abcdefa"))
+    expect(!ValidInstallID("0123456789abcdef0123456789abcdeg"))
+    expect(!ValidInstallID(""))
+}
+
+test "line ends are dropped from the whole install id file" {
+    expect(WithoutLineEnds("0123456789abcdef\r\n0123456789abcdef\n") ==
+        "0123456789abcdef0123456789abcdef")
+    expect(WithoutLineEnds("abc def") == "abc def")
+}
+
+test "an unlock is armed only with a person account as owner" {
+    expect(UnlockArmed("{\"armed\": true, \"owner_uid\": 1000}"))
+    expect(UnlockArmed("{\n  \"armed\" :\ttrue,\n  \"owner_uid\":12345\n}\n"))
+    expect(!UnlockArmed("{\"armed\": false, \"owner_uid\": 1000}"))
+    expect(!UnlockArmed("{\"armed\": true, \"owner_uid\": 999}"))
+    expect(!UnlockArmed("{\"armed\": true, \"owner_uid\": 0100}"))
+    expect(!UnlockArmed("{\"armed\": true}"))
+    expect(!UnlockArmed("{\"armed\":\n true, \"owner_uid\": 1000}"))
+    expect(UnlockArmed("{\"armed\": truely, \"owner_uid\": 1000x}"))
+}
+
+test "the F2FS volume name reads as blkid reports it" {
+    expect(F2FSLabel(utf16("atom-data", 512)) == "atom-data")
+    expect(F2FSLabel(utf16("", 512)) == "")
+    expect(F2FSLabel(utf16("atom-data", 9)) == "atom-data")
+}
+
+fn bootSector(name String, at u64, signed bool) own bytes.Bytes {
+    const opened = bytes.NewBuilder(512) else {
+        panic("boot sector builder cannot open")
+    }
+    var builder = opened
+    var index u64 = 0
+    while index < 510 {
+        var code u64 = 0
+        if index >= at && index < at + text.ByteLen(name) {
+            code = bootkit.ByteAt(name, index - at)
+        }
+        discard builder.WriteByte(code)
+        index += 1
+    }
+    if signed {
+        discard builder.WriteByte(85)
+        discard builder.WriteByte(170)
+    }
+    const sector = builder.Finish() else {
+        panic("boot sector builder is closed")
+    }
+    sector
+}
+
+test "only a signed FAT boot sector counts as an ESP" {
+    expect(FATBootSector(bootSector("FAT32   ", 82, true)))
+    expect(FATBootSector(bootSector("FAT16   ", 54, true)))
+    expect(!FATBootSector(bootSector("FAT32   ", 82, false)))
+    expect(!FATBootSector(bootSector("NTFS    ", 3, true)))
+}

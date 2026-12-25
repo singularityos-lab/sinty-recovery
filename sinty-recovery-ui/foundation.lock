@@ -2,9 +2,9 @@ format foundation.lock/v1
 root sinty.recoveryui 1.0.0
 target linux
 native c sinty_recoveryui - sha256:55adc9608f34b52bc2ab22884d62798c0e94e15fadaa3f7b8179d027ccfac89c
-package drm 0.2.0 sha256:fe28a8d2bc840d2176f66d2e293e6bcf962b8e0c0f79e3b26cf9f252569a7d99 registry foundation
-package linux 0.2.5 sha256:7e45faf2944572403cdc25b30d1cbe1652eb569790fe2898a12d2863f1a2205d registry foundation
-package texts 0.1.13 sha256:ab79182f14549ba1a68f6a2b6538d8a146d5d1ae2da0faaadceecc5fdee9231f registry foundation
+package drm 0.2.1 sha256:d9b595fb06d43a0660e0144509378ad79e539c541a77a66cf869afcea4e806e3 registry foundation
+package linux 0.2.20 sha256:887a0da74bf6ea129168806b16dbd9c2d13f0626cb306fba11c3186c1b7be5ba registry foundation
+package texts 0.1.15 sha256:961d67d441c18041d282dbe616d643eba360eaa2ec1671c8c41671858d9e9abe registry foundation
 edge linux texts
 edge sinty.recoveryui drm
 edge sinty.recoveryui linux

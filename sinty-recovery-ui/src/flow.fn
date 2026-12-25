@@ -220,7 +220,8 @@ fn onDataConfirm(&app App, event i32) void {
         return
     }
     const pin = app.pin.reveal()
-    const started = app.core.repairData(pin, app.word)
+    const word = text.Copy(app.word)
+    const started = app.core.repairData(pin, word)
     app.clearEntry()
     if started {
         app.toast = ""
@@ -334,7 +335,8 @@ fn onWifi(&app App, event i32) void {
         return
     }
     // The menu shows whether the network came up.
-    discard app.core.connect(app.ssid, "")
+    const ssid = text.Copy(app.ssid)
+    discard app.core.connect(ssid, "")
     app.screen = menuScreen()
     app.say("Connecting...")
 }
@@ -348,7 +350,8 @@ fn onPassword(&app App, event i32) void {
     app.say("Connecting...")
     const secret = app.password.reveal()
     // The menu shows whether the network came up.
-    discard app.core.connect(app.ssid, secret)
+    const ssid = text.Copy(app.ssid)
+    discard app.core.connect(ssid, secret)
     app.screen = menuScreen()
 }
 
@@ -413,7 +416,8 @@ fn onUnlockConfirm(&app App, event i32) void {
         return
     }
     const pin = app.pin.reveal()
-    const answer = app.core.unlockBootloader(app.word, pin)
+    const word = text.Copy(app.word)
+    const answer = app.core.unlockBootloader(word, pin)
     app.clearEntry()
     if answer.ok {
         app.toast = ""

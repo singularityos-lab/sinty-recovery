@@ -9,10 +9,6 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: false
-      - name: Fetch the boot library
-        run: git submodule update --init deps/sinty-initramfs
       - uses: mirkobrombin/setup-foundation@b5c53478b1353a7138d07eb72bd785d2f309b5d3
         with:
           foundation-version: 1.0.0

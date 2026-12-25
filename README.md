@@ -20,7 +20,6 @@ the current one, with no desktop.
 ## Build
 
 ```sh
-git submodule update --init deps/sinty-initramfs
 make build            # build/atom-recovery, build/sinty-pind and build/sinty-recovery-ui
 make test
 make check            # format and lint
@@ -31,9 +30,8 @@ Written in [Foundation](https://lang.foundation). Requires the Foundation SDK
 needs the singularity-loginui library and the Cairo and Pango development
 files. The boot and
 deployment logic is the `bootkit` package of
-[sinty-initramfs](https://github.com/singularityos-lab/sinty-initramfs), a
-submodule under `deps/`; the `download` and `linux` packages come from the
-Foundation registry.
+[sinty-initramfs](https://github.com/singularityos-lab/sinty-initramfs); it
+comes from the Foundation registry, like `download` and `linux`.
 
 ## Local API
 

@@ -1,11 +1,11 @@
 format foundation.lock/v1
 root sinty.recovery 1.0.0
 target linux
-package bootkit 0.1.0 sha256:d273db89b276dc528b8885758d320e04d98a2cc580f05e94ae3dcff37863be59 path ../deps/sinty-initramfs/boot
-package download 0.1.3 sha256:1b8a8674bfbea602cd51784fdba15c618af82be4a5b0b4cbd54eb22d07391995 registry foundation
+package bootkit 0.1.0 sha256:d143ecc5d29c90b9106e4fb0b16de610d7a7b35a507179fda2382114396330db registry foundation
+package download 0.1.5 sha256:cbe158093005ad2f8c86e1e79f60b0252a39a3e54785763603fe708bb00589f0 registry foundation
 package ed25519 0.1.0 sha256:1f29c752e3a5fdadafdb484b31cf328d93cda8646c91ea13bdde047998cf1f73 registry foundation
-package linux 0.2.17 sha256:ef9dd5028d781f5a48608e78530ee97a1388ab2c93b206a318c126f0dc42352f registry foundation
-package texts 0.1.13 sha256:ab79182f14549ba1a68f6a2b6538d8a146d5d1ae2da0faaadceecc5fdee9231f registry foundation
+package linux 0.2.20 sha256:887a0da74bf6ea129168806b16dbd9c2d13f0626cb306fba11c3186c1b7be5ba registry foundation
+package texts 0.1.15 sha256:961d67d441c18041d282dbe616d643eba360eaa2ec1671c8c41671858d9e9abe registry foundation
 edge bootkit ed25519
 edge bootkit linux
 edge bootkit texts
